@@ -1,0 +1,317 @@
+# Advisory security check for dependencies and secrets.
+#
+# Called from other repositories:
+#
+#   jobs:
+#     advisory:
+#       uses: reef-technologies/rt-security/.github/workflows/advisory.yml@v1
+#
+# It needs no secrets and uploads nothing, so it also runs on pull requests
+# opened by Dependabot and from forks. A red check informs the author; it is
+# not meant to be a required check and it does not gate deploys.
+#
+# The policy step is embedded below rather than kept in a separate file: a
+# called workflow cannot reliably check out its own repository at the version
+# the caller referenced. tests/test_policy.py extracts and tests it.
+name: Security advisory
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Dependencies and secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SYFT_VERSION: "1.57.2"
+      SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+      GRYPE_VERSION: "0.122.1"
+      GRYPE_SHA256: f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      SYFT_CHECK_FOR_APP_UPDATE: "false"
+      GRYPE_CHECK_FOR_APP_UPDATE: "false"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Syft, Grype and gitleaks
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/advisory-bin"
+          mkdir -p "$bin"
+          install_tool() {
+            local name="$1" url="$2" sha256="$3"
+            local dir="$RUNNER_TEMP/advisory-dist/$name"
+            mkdir -p "$dir"
+            curl -fsSL --retry 3 -o "$dir/archive.tar.gz" "$url"
+            echo "$sha256  $dir/archive.tar.gz" | sha256sum --check --strict --quiet -
+            tar -xzf "$dir/archive.tar.gz" -C "$dir"
+            install -m 0755 "$dir/$name" "$bin/$name"
+          }
+          install_tool syft "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz" "$SYFT_SHA256"
+          install_tool grype "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz" "$GRYPE_SHA256"
+          install_tool gitleaks "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" "$GITLEAKS_SHA256"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Scan dependencies
+        env:
+          GRYPE_DB_CACHE_DIR: ${{ runner.temp }}/grype-db
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/advisory"
+          mkdir -p "$out"
+          syft scan dir:. \
+            --exclude './.git/**' \
+            --exclude '**/node_modules/**' \
+            --exclude '**/.venv/**' \
+            --output "syft-json=$out/sbom.json"
+          grype "sbom:$out/sbom.json" --output json --file "$out/grype.json"
+
+      - name: Scan new commits for secrets
+        if: ${{ !cancelled() }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/advisory"
+          mkdir -p "$out"
+          is_commit() {
+            [ -n "$1" ] && [ "$1" != 0000000000000000000000000000000000000000 ] \
+              && git cat-file -e "$1^{commit}" 2>/dev/null
+          }
+          case "$EVENT_NAME" in
+            pull_request | pull_request_target) base="$PR_BASE" head="$PR_HEAD" ;;
+            push) base="$PUSH_BEFORE" head="$PUSH_AFTER" ;;
+            *) base="" head="" ;;
+          esac
+          if ! is_commit "$head"; then
+            head="$(git rev-parse HEAD)"
+          fi
+          if is_commit "$base"; then
+            log_opts="--no-merges $base..$head"
+            echo "commits ${base:0:12}..${head:0:12}" > "$out/gitleaks-scope.txt"
+          else
+            log_opts="--no-merges -1 $head"
+            echo "the last commit, ${head:0:12}" > "$out/gitleaks-scope.txt"
+          fi
+          gitleaks git --log-opts="$log_opts" --redact --no-banner --exit-code 0 \
+            --report-format json --report-path "$out/gitleaks.json" .
+          if [ ! -f "$out/gitleaks.json" ]; then
+            echo '[]' > "$out/gitleaks.json"
+          fi
+
+      - name: Apply the policy
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - "$RUNNER_TEMP/advisory" <<'POLICY'
+          """Turn the check red for a known exploited vulnerability, a critical or
+          high vulnerability that has a fix, or a possible secret in new commits."""
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          FAILING_SEVERITIES = {"Critical", "High"}
+          SEVERITIES = ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
+          RANK = {severity: index for index, severity in enumerate(SEVERITIES)}
+          LOWEST = len(RANK)
+
+
+          def load(name):
+              try:
+                  return json.loads((out / name).read_text())
+              except (OSError, ValueError):
+                  return None
+
+
+          def escape(text, prop=False):
+              text = str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              return text.replace(":", "%3A").replace(",", "%2C") if prop else text
+
+
+          def annotate(path, title, message, line=None):
+              props = f"file={escape(path, prop=True)}"
+              if line:
+                  props += f",line={int(line)}"
+              print(f"::error {props},title={escape(title, prop=True)}::{escape(message)}")
+
+
+          def cell(text):
+              return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+          def plural(count, one, many):
+              return f"{count} {one if count == 1 else many}"
+
+
+          def version_key(version):
+              return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", version)]
+
+
+          def merge_matches(matches):
+              """One finding per package, version and vulnerability.
+
+              Grype can report one vulnerability twice, from GitHub's advisory
+              database and from NVD. Such matches share a CVE identifier.
+              """
+              findings = {}
+              for match in matches:
+                  vuln, pkg = match["vulnerability"], match["artifact"]
+                  related = match.get("relatedVulnerabilities") or []
+                  ids = {vuln["id"]} | {r["id"] for r in related if r.get("id")}
+                  cves = sorted(i for i in ids if i.startswith("CVE-"))
+                  key = (pkg["name"], pkg.get("version", ""), cves[0] if cves else vuln["id"])
+                  severity = vuln.get("severity") or "Unknown"
+                  fix = vuln.get("fix") or {}
+                  finding = findings.setdefault(key, {
+                      "package": pkg["name"], "version": pkg.get("version", ""), "ids": set(), "links": {},
+                      "severity": severity, "kev": False, "fixed": False, "fixed_in": set(), "paths": set(),
+                  })
+                  finding["ids"] |= ids
+                  if vuln.get("dataSource"):
+                      finding["links"][vuln["id"]] = vuln["dataSource"]
+                  if RANK.get(severity, LOWEST) < RANK.get(finding["severity"], LOWEST):
+                      finding["severity"] = severity
+                  finding["kev"] |= bool(vuln.get("knownExploited")) or any(r.get("knownExploited") for r in related)
+                  finding["fixed"] |= fix.get("state") == "fixed"
+                  finding["fixed_in"] |= set(fix.get("versions") or [])
+                  finding["paths"] |= {loc["path"].lstrip("/") for loc in pkg.get("locations", [])}
+              return list(findings.values())
+
+
+          def is_failing(finding):
+              return finding["kev"] or (finding["fixed"] and finding["severity"] in FAILING_SEVERITIES)
+
+
+          def urgency(finding):
+              return (not finding["kev"], RANK.get(finding["severity"], LOWEST))
+
+
+          def display_id(finding):
+              linked = sorted(finding["links"], key=lambda i: (i.startswith("CVE-"), i))
+              main = linked[0] if linked else sorted(finding["ids"])[0]
+              text = f"[{main}]({finding['links'][main]})" if main in finding["links"] else main
+              aliases = sorted(finding["ids"] - {main})
+              return text + (" (" + ", ".join(aliases) + ")" if aliases else "")
+
+
+          problems = []
+          body = ["### Dependencies", ""]
+
+          sbom, grype = load("sbom.json"), load("grype.json")
+          if sbom is None or grype is None:
+              problems.append("the dependency scan did not finish; see the log")
+              body.append("The dependency scan did not finish; see the log of the earlier steps.")
+          else:
+              artifacts = sbom.get("artifacts", [])
+              sources = sorted({loc["path"].lstrip("/") for a in artifacts for loc in a.get("locations", [])})
+              if sources:
+                  body.append(plural(len(artifacts), "package", "packages") + " from "
+                              + ", ".join(f"`{source}`" for source in sources) + ".")
+              else:
+                  body.append("No lockfile or dependency manifest was found.")
+
+              findings = merge_matches(grype.get("matches", []))
+              failing = [f for f in findings if is_failing(f)]
+              worst = {}
+              for f in failing:
+                  dependency = (f["package"], f["version"])
+                  worst[dependency] = min(worst.get(dependency, (True, LOWEST)), urgency(f))
+              failing.sort(key=lambda f: (worst[(f["package"], f["version"])], f["package"],
+                                          version_key(f["version"]), urgency(f), sorted(f["ids"])))
+              if failing:
+                  problems.append(plural(len(failing), "vulnerability", "vulnerabilities") + " in "
+                                  + plural(len(worst), "dependency", "dependencies"))
+                  body += ["", "| Package | Version | Vulnerability | Severity | Known exploited | Fixed in | Found in |",
+                           "|---|---|---|---|---|---|---|"]
+                  locations = {}
+                  for f in failing:
+                      fixed_in = ", ".join(sorted(f["fixed_in"], key=version_key)) or "no fix yet"
+                      cells = [f["package"], f["version"], display_id(f), f["severity"], "yes" if f["kev"] else "no",
+                               fixed_in, ", ".join(f"`{p}`" for p in sorted(f["paths"]))]
+                      body.append("| " + " | ".join(cell(c) for c in cells) + " |")
+                      for path in f["paths"]:
+                          locations.setdefault((path, f["package"], f["version"]), []).append(f)
+                  for (path, package, version), items in sorted(locations.items()):
+                      parts = [f"{sum(i['severity'] == s for i in items)} {s.lower()}"
+                               for s in SEVERITIES if any(i["severity"] == s for i in items)]
+                      message = plural(len(items), "vulnerability", "vulnerabilities") + " (" + ", ".join(parts) + ")"
+                      known_exploited = sum(i["kev"] for i in items)
+                      if known_exploited:
+                          message += f", {known_exploited} known exploited"
+                      annotate(path, f"{package} {version}", message + ". See the job summary.")
+
+              counts = {}
+              for f in findings:
+                  if not is_failing(f):
+                      counts.setdefault(f["severity"], [0, 0])[0 if f["fixed"] else 1] += 1
+              if counts:
+                  parts = []
+                  for severity in SEVERITIES:
+                      if severity in counts:
+                          with_fix, without_fix = counts[severity]
+                          part = f"{severity.lower()} {with_fix + without_fix}"
+                          if with_fix:
+                              part += f" ({with_fix} with a fix)"
+                          parts.append(part)
+                  body += ["", "Other findings, which do not turn the check red: " + ", ".join(parts) + "."]
+              ignored = len(grype.get("ignoredMatches") or [])
+              if ignored:
+                  body += ["", plural(ignored, "match was", "matches were") + " ignored by the Grype configuration."]
+              built = (((grype.get("descriptor") or {}).get("db") or {}).get("status") or {}).get("built")
+              if built:
+                  body += ["", f"Vulnerability database built {built}."]
+
+          body += ["", "### Secrets in new commits", ""]
+          leaks = load("gitleaks.json")
+          try:
+              scope = (out / "gitleaks-scope.txt").read_text().strip()
+          except OSError:
+              scope = "the new commits"
+          if leaks is None:
+              problems.append("the secret scan did not finish; see the log")
+              body.append("The secret scan did not finish; see the log of the earlier steps.")
+          elif leaks:
+              problems.append(plural(len(leaks), "possible secret", "possible secrets") + " in new commits")
+              body += [f"gitleaks scanned {scope}. Treat a real secret as leaked: rotate it first, then remove it.",
+                       "", "| Rule | File | Line | Commit | Fingerprint for `.gitleaksignore` |", "|---|---|---|---|---|"]
+              for leak in leaks:
+                  cells = [leak.get("RuleID", ""), leak.get("File", ""), leak.get("StartLine", ""),
+                           str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]
+                  body.append("| " + " | ".join(cell(c) for c in cells) + " |")
+                  annotate(leak.get("File", ""), f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
+                           "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))
+          else:
+              body.append(f"No secrets found in {scope}.")
+
+          if problems:
+              head = ["## Security advisory: needs attention", ""] + [f"- {p}" for p in problems]
+          else:
+              head = ["## Security advisory: nothing to fix"]
+          head += ["", "This check is advisory. It turns red for a vulnerability in CISA's Known Exploited "
+                   "Vulnerabilities catalogue, a critical or high vulnerability that has a fix, or a possible "
+                   "secret in the new commits.", ""]
+          text = "\n".join(head + body) + "\n"
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write(text)
+          else:
+              sys.stdout.write(text)
+          print("Result: " + ("; ".join(problems) if problems else "nothing to fix"))
+          sys.exit(1 if problems else 0)
+          POLICY
