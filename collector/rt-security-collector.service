@@ -1,0 +1,17 @@
+[Unit]
+Description=Host collector of rt-security: host record and SBOMs of running images
+Documentation=https://github.com/reef-technologies/rt-security#host-collector
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# HOST_ID, SYFT_IMAGE, BUCKET, AWS_DEFAULT_REGION and the host's write-only credential.
+EnvironmentFile=/etc/rt-security-collector/env
+Environment=WORK=/var/lib/rt-security-collector
+StateDirectory=rt-security-collector
+StateDirectoryMode=0700
+ExecStart=/usr/local/lib/rt-security-collector/collector.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h

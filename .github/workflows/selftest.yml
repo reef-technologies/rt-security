@@ -20,6 +20,10 @@ jobs:
           persist-credentials: false
       - name: Run the tests
         run: python3 tests/test_policy.py
+      - name: Run the central scan tests
+        run: python3 tests/test_central_scan.py -v
+      - name: Check the collector scripts
+        run: shellcheck collector/collector.sh collector/install.sh
 
   secret-scan:
     name: Secret scan tests

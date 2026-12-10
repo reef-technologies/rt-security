@@ -145,6 +145,54 @@ A caller that wants to review every change can reference a commit instead.
 Syft, Grype and gitleaks are installed at fixed versions, and their archives are verified against checksums
 recorded in the workflow. The vulnerability database is downloaded fresh on every run.
 
+## Host collector
+
+`collector/collector.sh` runs on a host once a day. It writes a host record and the SBOMs of the running images
+into one archive and uploads it as `hosts/<host-id>/runs/<time>.tar.gz` to the store, a private bucket.
+It holds no policy, no vulnerability database and no scanner: Syft runs in a container pinned by digest.
+
+The host record has the OS release, the running and the installed kernels, whether a reboot is required,
+the upgradable packages as `apt` lists them, the state of `unattended-upgrades`, and every running container
+with its Compose project, image, labels and the deployed commit (`DEPLOY_SHA`) where the image has one.
+It reads nothing else from the containers' or the images' environment.
+An image's SBOM is uploaded again only after 7 days; the central scan looks 8 days back for it.
+
+It changes nothing on the host except its work directory and the Syft image, and it needs the Docker socket,
+which is equivalent to root on the host.
+
+Install, as root on the host, from a copy of `collector/`:
+
+1. Create `/etc/rt-security-collector/env`, owned by root with mode 600, with `HOST_ID`, `SYFT_IMAGE`, `BUCKET`,
+   `AWS_DEFAULT_REGION` and the host's credential (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`).
+   The credential may only write under `hosts/<host-id>/`; the collector signs its upload with it.
+2. Run `./install.sh`. It installs the script and a daily systemd timer. `./install.sh remove` undoes it.
+
+Run once without installing, for example over SSH, by giving it `PUT_URL`: a pre-signed URL made elsewhere.
+The host then gets no credential at all.
+
+## Central scan
+
+`scan/central_scan.py` runs daily from `rt-security-state`. For every host whose newest record is at most
+48 hours old, it scans the host's packages and the SBOMs of the images it runs with Grype and applies
+exceptions with the advisory check's own policy code, which it loads from `.github/workflows/advisory.yml`.
+
+- **Exceptions:** an image takes the `.vex/` of the repository its Compose project comes from, read from that
+  repository's default branch; host packages take `vex/<host-id>/` of `rt-security-state`; every asset takes
+  `vex/global/`.
+- **Classes:** A for a known exploited vulnerability or a critical one with a fix, B for a high one with a fix,
+  C for any other with a fix and for a security update that `apt` has pending, D for the rest.
+- **Kernel:** one finding per host, from the modules package of the running kernel; Grype repeats every kernel
+  vulnerability for each installed kernel package, so the others are left out of the scan.
+- **Where the fix is:** for a dependency from a lockfile, whether the repository's default branch still has the
+  vulnerability; for a package of the base image, a rebuild with `--pull`; for a third-party image, a new pin.
+  An image's `org.opencontainers.image.source` and `org.opencontainers.image.revision` labels, or `DEPLOY_SHA`,
+  name the repository and the commit it was built from.
+- **State:** a finding keeps the date it was first seen. It closes when a fresh record of its host no longer
+  has it, and freezes while its host is silent.
+
+It writes `current.json`, `state.json` and `summary.md`. The asset map, `assets.json`, names the owners and the
+repository of each Compose project.
+
 ## Development
 
 The tests extract the steps of the workflow and run them.
@@ -155,5 +203,7 @@ The tests extract the steps of the workflow and run them.
   a vulnerable PyYAML, and on pull requests that add PyYAML or leave it as it was.
   It needs `syft` and `grype` on `PATH` and downloads the vulnerability database
   unless `GRYPE_DB_CACHE_DIR` points at one.
-- The Self-test workflow runs all three with the scanners at the pinned versions, and the advisory check
+- `python3 tests/test_central_scan.py` runs the central scan on synthetic collector archives, with stand-ins
+  for Grype and Syft.
+- The Self-test workflow runs them all with the scanners at the pinned versions, and the advisory check
   on this repository.

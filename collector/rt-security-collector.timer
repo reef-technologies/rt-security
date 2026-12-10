@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the host collector of rt-security once a day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=3h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
