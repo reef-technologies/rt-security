@@ -10,6 +10,10 @@
 # opened by Dependabot and from forks. A red check informs the author; it is
 # not meant to be a required check and it does not gate deploys.
 #
+# On a pull request it also scans the base commit and turns red only for the
+# vulnerabilities the pull request adds; those the base branch already has
+# become warnings. A push counts every vulnerability.
+#
 # Exceptions are OpenVEX statements in the caller's .vex/ directory, with an
 # expires date of our own; README.md describes them.
 #
@@ -67,19 +71,39 @@ jobs:
       - name: Scan dependencies
         env:
           GRYPE_DB_CACHE_DIR: ${{ runner.temp }}/grype-db
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/advisory"
+          base="$RUNNER_TEMP/advisory-base"
           mkdir -p "$out"
-          syft scan dir:. \
-            --exclude './.git/**' \
-            --exclude '**/node_modules/**' \
-            --exclude '**/.venv/**' \
-            --output "syft-json=$out/sbom.json"
-          # Grype runs outside the repository so that a .grype.yaml there cannot
-          # change the scan. Exceptions come from .vex/ and the policy applies them.
-          cd "$RUNNER_TEMP"
-          grype "sbom:$out/sbom.json" --output json --file "$out/grype.json"
+          scan() {
+            local directory="$1" prefix="$2"
+            syft scan "dir:$directory" \
+              --exclude './.git/**' \
+              --exclude '**/node_modules/**' \
+              --exclude '**/.venv/**' \
+              --output "syft-json=$out/${prefix}sbom.json"
+            # Grype runs outside the repository so that a .grype.yaml there cannot
+            # change the scan. Exceptions come from .vex/ and the policy applies them.
+            (cd "$RUNNER_TEMP" && grype "sbom:$out/${prefix}sbom.json" --output json --file "$out/${prefix}grype.json")
+          }
+          scan . ""
+          # On a pull request the base commit is scanned too, so that the policy can
+          # tell what the pull request adds from what the base branch already has.
+          case "$EVENT_NAME" in
+            pull_request | pull_request_target)
+              if [ -n "$PR_BASE" ] && git worktree add --detach "$base" "$PR_BASE" > /dev/null 2>&1; then
+                if ! scan "$base" base-; then
+                  rm -f "$out/base-sbom.json" "$out/base-grype.json"
+                  echo "::warning title=Base commit not scanned::Every vulnerability counts; see the log of this step."
+                fi
+              else
+                echo "::warning title=Base commit not checked out::Every vulnerability counts."
+              fi
+              ;;
+          esac
 
       - name: Scan new commits for secrets
         if: ${{ !cancelled() }}
@@ -120,13 +144,22 @@ jobs:
 
       - name: Apply the policy
         if: ${{ !cancelled() }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          python3 - "$RUNNER_TEMP/advisory" . <<'POLICY'
+          python3 - "$RUNNER_TEMP/advisory" . "$RUNNER_TEMP/advisory-base" <<'POLICY'
           """Turn the check red for a known exploited vulnerability, a critical or
           high vulnerability that has a fix, or a possible secret in new commits.
 
+          On a pull request a vulnerability counts only if the pull request adds it:
+          the base commit, scanned with its own .vex/, decides what was already there.
+          Vulnerabilities the base branch already has are listed as warnings.
+
           Exceptions are OpenVEX statements in .vex/ that carry an expires date,
           a field of our own that OpenVEX does not define.
+
+          Other programs, such as the central scan of running hosts, load these
+          functions without running main(), so that they apply the same rules.
           """
           import json
           import os
@@ -136,8 +169,6 @@ jobs:
           from pathlib import Path
           from urllib.parse import unquote
 
-          out = Path(sys.argv[1])
-          root = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
           FAILING_SEVERITIES = {"Critical", "High"}
           SEVERITIES = ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
           RANK = {severity: index for index, severity in enumerate(SEVERITIES)}
@@ -154,12 +185,13 @@ jobs:
               "component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
               "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist",
           }
+          PULL_REQUEST_EVENTS = {"pull_request", "pull_request_target"}
           TODAY = datetime.now(timezone.utc).date()
 
 
-          def load(name):
+          def load(directory, name):
               try:
-                  return json.loads((out / name).read_text())
+                  return json.loads((Path(directory) / name).read_text())
               except (OSError, ValueError):
                   return None
 
@@ -425,9 +457,10 @@ jobs:
               return record
 
 
-          def read_exceptions():
-              """Statements from every OpenVEX document in .vex/, and the files that could not be read."""
+          def read_exceptions(root):
+              """Statements from every OpenVEX document in root/.vex/, and the files that could not be read."""
               statements, broken = [], []
+              root = Path(root)
               for file in sorted((root / VEX_DIR).glob("**/*.json")):
                   path = file.relative_to(root).as_posix()
                   try:
@@ -478,29 +511,13 @@ jobs:
               return group, exception["file"], exception["name"]
 
 
-          problems = []
-          notes = []
-          warnings = []
-          head_notes = []
-          body = ["### Dependencies", ""]
+          def apply_exceptions(findings, exceptions):
+              """The findings that no valid exception covers.
 
-          sbom, grype = load("sbom.json"), load("grype.json")
-          if sbom is None or grype is None:
-              problems.append("the dependency scan did not finish; see the log")
-              body.append("The dependency scan did not finish; see the log of the earlier steps.")
-          else:
-              artifacts = sbom.get("artifacts", [])
-              sources = sorted({loc["path"].lstrip("/") for a in artifacts for loc in a.get("locations", [])})
-              if sources:
-                  body.append(plural(len(artifacts), "package", "packages") + " from "
-                              + ", ".join(f"`{source}`" for source in sources) + ".")
-              else:
-                  body.append("No lockfile or dependency manifest was found.")
-
-              # A built-in ignore rule names one identifier; drop the duplicate under the other one too.
-              ignored = {match_key(m) for m in grype.get("ignoredMatches") or []}
-              findings = [f for f in merge_matches(grype.get("matches", [])) if f["key"] not in ignored]
-              exceptions, broken = read_exceptions()
+              The newest statement that covers a finding hides it; every statement
+              that covers it counts the match.
+              """
+              visible = []
               for finding in findings:
                   covering = [e for e in exceptions if not e["problem"] and covers(e, finding)]
                   for exception in covering:
@@ -509,162 +526,277 @@ jobs:
                       newest = max(covering, key=lambda e: e["written"])
                       newest["hidden"] += 1
                       finding["exception"] = newest
-              findings = [f for f in findings if "exception" not in f]
-              failing = [f for f in findings if is_failing(f)]
+                  else:
+                      visible.append(finding)
+              return visible
+
+
+          def scan_findings(grype):
+              """Findings from Grype's JSON output, and the keys that its built-in rules ignore."""
+              # A built-in ignore rule names one identifier; drop the duplicate under the other one too.
+              ignored = {match_key(m) for m in grype.get("ignoredMatches") or []}
+              return [f for f in merge_matches(grype.get("matches", [])) if f["key"] not in ignored], ignored
+
+
+          def vulnerability_key(finding):
+              """The package and the vulnerability, without the version.
+
+              A pull request that moves a package to another version with the same
+              vulnerability does not add that vulnerability.
+              """
+              return finding["package"].lower(), finding["key"][2]
+
+
+          def failing_keys(grype, root):
+              """Keys of the vulnerabilities that turn a scan red, after the exceptions in root/.vex/."""
+              findings, _ = scan_findings(grype)
+              exceptions, _ = read_exceptions(root) if root and Path(root).is_dir() else ([], [])
+              return {vulnerability_key(f) for f in apply_exceptions(findings, exceptions) if is_failing(f)}
+
+
+          def by_dependency(failing):
+              """Failing findings grouped by package and version, the most urgent first."""
               dependencies = {}
               for f in failing:
                   dependencies.setdefault((f["package"], f["version"]), []).append(f)
-              ordered = sorted(dependencies.items(),
-                               key=lambda item: (min(urgency(f) for f in item[1]), item[0][0], version_key(item[0][1])))
-              if ordered:
-                  problems.append(plural(len(failing), "vulnerability", "vulnerabilities") + " in "
-                                  + plural(len(ordered), "dependency", "dependencies"))
-                  body += ["", "| Package | Version | Critical | High | Known exploited | Upgrade to at least | Found in |",
-                           "|---|---|---|---|---|---|---|"]
-                  details = []
-                  for (package, version), items in ordered:
-                      items.sort(key=lambda f: (urgency(f), sorted(f["ids"])))
-                      known_exploited = sum(f["kev"] for f in items)
-                      target, unfixed = upgrade_target(items, version)
-                      upgrade = target or "no fix yet"
-                      if target and unfixed:
-                          upgrade += f" ({unfixed} without a fix)"
-                      paths = sorted(set().union(*(f["paths"] for f in items)))
-                      body.append(row([package, version, sum(f["severity"] == "Critical" for f in items),
-                                       sum(f["severity"] == "High" for f in items), known_exploited, upgrade,
-                                       ", ".join(f"`{p}`" for p in paths)]))
-                      parts = [f"{sum(f['severity'] == s for f in items)} {s.lower()}"
-                               for s in SEVERITIES if any(f["severity"] == s for f in items)]
-                      message = plural(len(items), "vulnerability", "vulnerabilities") + " (" + ", ".join(parts) + ")"
-                      if known_exploited:
-                          message += f", {known_exploited} known exploited"
-                      message += f". Upgrade to at least {target}." if target else ". No fix yet."
-                      if target and unfixed:
-                          message += f" {unfixed} of them {'has' if unfixed == 1 else 'have'} no fix yet."
-                      for path in paths:
-                          notes.append((min(urgency(f) for f in items),
-                                        annotation(path, f"{package} {version}", message + " See the job summary.")))
-                      for f in items:
-                          details.append(row([package, version, display_id(f), f["severity"], "yes" if f["kev"] else "no",
-                                              ", ".join(sorted(f["fixed_in"], key=version_key)) or "no fix yet",
-                                              ", ".join(f"`{p}`" for p in sorted(f["purls"]))]))
-                  body += ["", "<details><summary>All " + plural(len(failing), "vulnerability", "vulnerabilities")
-                           + "</summary>", "",
-                           "| Package | Version | Vulnerability | Severity | Known exploited | Fixed in | Package URL |",
-                           "|---|---|---|---|---|---|---|"] + details + ["", "</details>"]
+              return sorted(dependencies.items(),
+                            key=lambda item: (min(urgency(f) for f in item[1]), item[0][0], version_key(item[0][1])))
 
-              counts = {}
-              for f in findings:
-                  if not is_failing(f):
-                      counts.setdefault(f["severity"], [0, 0])[0 if f["fixed"] else 1] += 1
-              if counts:
-                  parts = []
-                  for severity in SEVERITIES:
-                      if severity in counts:
-                          with_fix, without_fix = counts[severity]
-                          part = f"{severity.lower()} {with_fix + without_fix}"
-                          if with_fix:
-                              part += f" ({with_fix} with a fix)"
-                          parts.append(part)
-                  body += ["", "Other findings, which do not turn the check red: " + ", ".join(parts) + "."]
 
-              if exceptions or broken:
-                  hidden = sum(e["hidden"] for e in exceptions)
-                  not_applied = [e for e in exceptions if e["problem"] and e["warn"]]
-                  if hidden:
-                      head_notes.append(f"Exceptions in `.vex/` hide {plural(hidden, 'vulnerability', 'vulnerabilities')}.")
-                  if not_applied:
-                      head_notes.append(plural(len(not_applied), "exception in `.vex/` is", "exceptions in `.vex/` are")
-                                        + " not applied; the Exceptions section says why.")
-                  body += ["", "#### Exceptions", "",
-                           plural(len(exceptions), "statement", "statements") + " in `.vex/`. A statement applies until"
-                           f" its `expires` date, which is at most {MAX_EXCEPTION_DAYS} days after its timestamp."]
-                  if exceptions:
-                      body += ["", "| Vulnerability | Package | Status | Reason | Expires | Result | File |",
-                               "|---|---|---|---|---|---|---|"]
-                      for e in sorted(exceptions, key=exception_order):
-                          body.append(row([e["name"], ", ".join(describe_purl(p) for p in e["purls"]) or "-",
-                                           e["status"] or "-", e["reason"] or "-", e["expires"] or "-",
-                                           exception_result(e), f"`{e['file']}`"]))
-                          if e["problem"] and e["warn"]:
-                              warnings.append(annotation(e["file"], "Exception not applied",
-                                                         f"{e['name']}: {e['problem']}. See the job summary.",
-                                                         level="warning"))
-                  if broken:
-                      problems.append(plural(len(broken), "exception file", "exception files") + " could not be read")
-                      body += ["", "Files that could not be read, so none of their statements apply:", ""]
-                      for path, reason in broken:
-                          body.append(f"- `{path}`: {reason}")
-                          notes.append((BROKEN_FILE_PRIORITY,
-                                        annotation(path, "Exception file not read", reason + ". See the job summary.")))
-              if ignored:
-                  body += ["", plural(len(ignored), "vulnerability is", "vulnerabilities are")
-                           + " ignored by Grype's built-in rules."]
-              if (root / ".grype.yaml").exists():
-                  body += ["", "This check does not read `.grype.yaml`. Exceptions belong in `.vex/`; "
-                           "the README of reef-technologies/rt-security describes them."]
-                  warnings.append(annotation(".grype.yaml", "File not used",
-                                             "This check does not read .grype.yaml. Exceptions belong in .vex/; "
-                                             "the README of reef-technologies/rt-security describes them.",
-                                             level="warning"))
-              built = (((grype.get("descriptor") or {}).get("db") or {}).get("status") or {}).get("built")
-              if built:
-                  body += ["", f"Vulnerability database built {built}."]
+          def count_text(findings, dependencies):
+              return (plural(len(findings), "vulnerability", "vulnerabilities") + " in "
+                      + plural(len(dependencies), "dependency", "dependencies"))
 
-          body += ["", "### Secrets in new commits", ""]
-          leaks = load("gitleaks.json")
-          try:
-              scope = (out / "gitleaks-scope.txt").read_text().strip()
-          except OSError:
-              scope = "the new commits"
-          if leaks is None:
-              problems.append("the secret scan did not finish; see the log")
-              body.append("The secret scan did not finish; see the log of the earlier steps.")
-          elif leaks:
-              problems.append(plural(len(leaks), "possible secret", "possible secrets") + " in new commits")
-              body += [f"gitleaks scanned {scope}. Treat a real secret as leaked: rotate it first, then remove it.",
-                       "", "| Rule | File | Line | Commit | Fingerprint for `.gitleaksignore` |", "|---|---|---|---|---|"]
-              for leak in leaks:
-                  body.append(row([leak.get("RuleID", ""), leak.get("File", ""), leak.get("StartLine", ""),
-                                   str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]))
-                  notes.append((SECRET_PRIORITY, annotation(
-                      leak.get("File", ""), f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
-                      "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))))
-          else:
-              body.append(f"No secrets found in {scope}.")
 
-          notes.sort(key=lambda note: note[0])
-          for _, line in notes[:MAX_ANNOTATIONS]:
-              print(line)
-          if len(notes) > MAX_ANNOTATIONS:
-              extra = len(notes) - MAX_ANNOTATIONS
-              warnings.insert(0, "::warning title=More findings::" + plural(extra, "more annotation was",
-                                                                            "more annotations were")
-                              + " left out. The job summary lists every finding.")
-          if len(warnings) > MAX_ANNOTATIONS:
-              extra = len(warnings) - MAX_ANNOTATIONS + 1
-              warnings = warnings[:MAX_ANNOTATIONS - 1] + [
-                  "::warning title=More warnings::" + plural(extra, "more warning was", "more warnings were")
-                  + " left out. The job summary lists every exception."]
-          for line in warnings:
-              print(line)
+          def dependency_section(failing, details_label, existing=False):
+              """A table row per dependency, then every vulnerability, and an annotation per dependency and file.
 
-          if problems:
-              head = ["## Security advisory: needs attention", ""] + [f"- {p}" for p in problems]
-          else:
-              head = ["## Security advisory: nothing to fix"]
-          head += ["", "This check is advisory. It turns red for a vulnerability in CISA's Known Exploited "
-                   "Vulnerabilities catalogue, a critical or high vulnerability that has a fix, or a possible "
-                   "secret in the new commits.", ""]
-          if head_notes:
-              head += [" ".join(head_notes), ""]
-          text = "\n".join(head + body) + "\n"
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as summary:
-                  summary.write(text)
-          else:
-              sys.stdout.write(text)
-          print("Result: " + ("; ".join(problems) if problems else "nothing to fix"))
-          sys.exit(1 if problems else 0)
+              The annotations are errors, or warnings for what the base branch already has.
+              """
+              ordered = by_dependency(failing)
+              body = ["", "| Package | Version | Critical | High | Known exploited | Upgrade to at least | Found in |",
+                      "|---|---|---|---|---|---|---|"]
+              details, notes = [], []
+              for (package, version), items in ordered:
+                  items.sort(key=lambda f: (urgency(f), sorted(f["ids"])))
+                  known_exploited = sum(f["kev"] for f in items)
+                  target, unfixed = upgrade_target(items, version)
+                  upgrade = target or "no fix yet"
+                  if target and unfixed:
+                      upgrade += f" ({unfixed} without a fix)"
+                  paths = sorted(set().union(*(f["paths"] for f in items)))
+                  body.append(row([package, version, sum(f["severity"] == "Critical" for f in items),
+                                   sum(f["severity"] == "High" for f in items), known_exploited, upgrade,
+                                   ", ".join(f"`{p}`" for p in paths)]))
+                  parts = [f"{sum(f['severity'] == s for f in items)} {s.lower()}"
+                           for s in SEVERITIES if any(f["severity"] == s for f in items)]
+                  message = plural(len(items), "vulnerability", "vulnerabilities") + " (" + ", ".join(parts) + ")"
+                  if known_exploited:
+                      message += f", {known_exploited} known exploited"
+                  message += f". Upgrade to at least {target}." if target else ". No fix yet."
+                  if target and unfixed:
+                      message += f" {unfixed} of them {'has' if unfixed == 1 else 'have'} no fix yet."
+                  if existing:
+                      message += " The base branch already has it, so it does not turn this pull request red."
+                  for path in paths:
+                      notes.append((min(urgency(f) for f in items),
+                                    annotation(path, f"{package} {version}", message + " See the job summary.",
+                                               level="warning" if existing else "error")))
+                  for f in items:
+                      details.append(row([package, version, display_id(f), f["severity"], "yes" if f["kev"] else "no",
+                                          ", ".join(sorted(f["fixed_in"], key=version_key)) or "no fix yet",
+                                          ", ".join(f"`{p}`" for p in sorted(f["purls"]))]))
+              body += ["", f"<details><summary>{details_label}</summary>", "",
+                       "| Package | Version | Vulnerability | Severity | Known exploited | Fixed in | Package URL |",
+                       "|---|---|---|---|---|---|---|"] + details + ["", "</details>"]
+              return ordered, body, notes
+
+
+          def main():
+              out = Path(sys.argv[1])
+              root = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
+              base_root = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+              pull_request = os.environ.get("EVENT_NAME", "") in PULL_REQUEST_EVENTS
+              problems = []
+              notes = []
+              warnings = []
+              backlog = []
+              head_notes = []
+              existing = []
+              body = ["### Dependencies", ""]
+
+              sbom, grype = load(out, "sbom.json"), load(out, "grype.json")
+              if sbom is None or grype is None:
+                  problems.append("the dependency scan did not finish; see the log")
+                  body.append("The dependency scan did not finish; see the log of the earlier steps.")
+              else:
+                  artifacts = sbom.get("artifacts", [])
+                  sources = sorted({loc["path"].lstrip("/") for a in artifacts for loc in a.get("locations", [])})
+                  if sources:
+                      body.append(plural(len(artifacts), "package", "packages") + " from "
+                                  + ", ".join(f"`{source}`" for source in sources) + ".")
+                  else:
+                      body.append("No lockfile or dependency manifest was found.")
+
+                  findings, ignored = scan_findings(grype)
+                  exceptions, broken = read_exceptions(root)
+                  findings = apply_exceptions(findings, exceptions)
+                  failing = [f for f in findings if is_failing(f)]
+                  baseline = None
+                  if pull_request:
+                      base_grype = load(out, "base-grype.json")
+                      if base_grype is None:
+                          head_notes.append("The base commit could not be scanned, so every vulnerability counts.")
+                      else:
+                          baseline = failing_keys(base_grype, base_root)
+                  added = [f for f in failing if baseline is None or vulnerability_key(f) not in baseline]
+                  existing = [f for f in failing if baseline is not None and vulnerability_key(f) in baseline]
+                  if added:
+                      ordered, lines, found = dependency_section(
+                          added, "All " + plural(len(added), "vulnerability", "vulnerabilities"))
+                      if baseline is None:
+                          problems.append(count_text(added, ordered))
+                      else:
+                          problems.append(count_text(added, ordered) + " added by this pull request")
+                          body += ["", "#### Added by this pull request"]
+                      body += lines
+                      notes += found
+                  if existing:
+                      ordered, lines, found = dependency_section(
+                          existing, "All " + plural(len(existing), "vulnerability", "vulnerabilities")
+                          + " already on the base branch", existing=True)
+                      one = len(existing) == 1
+                      head_notes.append(count_text(existing, ordered) + (" is" if one else " are")
+                                        + " already on the base branch and " + ("does" if one else "do")
+                                        + " not turn this pull request red.")
+                      body += ["", "#### Already on the base branch", "",
+                               "They turn the check red on the base branch, but not on a pull request"
+                               " that leaves them as they are."] + lines
+                      backlog += found
+
+                  counts = {}
+                  for f in findings:
+                      if not is_failing(f):
+                          counts.setdefault(f["severity"], [0, 0])[0 if f["fixed"] else 1] += 1
+                  if counts:
+                      parts = []
+                      for severity in SEVERITIES:
+                          if severity in counts:
+                              with_fix, without_fix = counts[severity]
+                              part = f"{severity.lower()} {with_fix + without_fix}"
+                              if with_fix:
+                                  part += f" ({with_fix} with a fix)"
+                              parts.append(part)
+                      body += ["", "Other findings, which do not turn the check red: " + ", ".join(parts) + "."]
+
+                  if exceptions or broken:
+                      hidden = sum(e["hidden"] for e in exceptions)
+                      not_applied = [e for e in exceptions if e["problem"] and e["warn"]]
+                      if hidden:
+                          head_notes.append(f"Exceptions in `.vex/` hide {plural(hidden, 'vulnerability', 'vulnerabilities')}.")
+                      if not_applied:
+                          head_notes.append(plural(len(not_applied), "exception in `.vex/` is", "exceptions in `.vex/` are")
+                                            + " not applied; the Exceptions section says why.")
+                      body += ["", "#### Exceptions", "",
+                               plural(len(exceptions), "statement", "statements") + " in `.vex/`. A statement applies until"
+                               f" its `expires` date, which is at most {MAX_EXCEPTION_DAYS} days after its timestamp."]
+                      if exceptions:
+                          body += ["", "| Vulnerability | Package | Status | Reason | Expires | Result | File |",
+                                   "|---|---|---|---|---|---|---|"]
+                          for e in sorted(exceptions, key=exception_order):
+                              body.append(row([e["name"], ", ".join(describe_purl(p) for p in e["purls"]) or "-",
+                                               e["status"] or "-", e["reason"] or "-", e["expires"] or "-",
+                                               exception_result(e), f"`{e['file']}`"]))
+                              if e["problem"] and e["warn"]:
+                                  warnings.append(annotation(e["file"], "Exception not applied",
+                                                             f"{e['name']}: {e['problem']}. See the job summary.",
+                                                             level="warning"))
+                      if broken:
+                          problems.append(plural(len(broken), "exception file", "exception files") + " could not be read")
+                          body += ["", "Files that could not be read, so none of their statements apply:", ""]
+                          for path, reason in broken:
+                              body.append(f"- `{path}`: {reason}")
+                              notes.append((BROKEN_FILE_PRIORITY,
+                                            annotation(path, "Exception file not read", reason + ". See the job summary.")))
+                  if ignored:
+                      body += ["", plural(len(ignored), "vulnerability is", "vulnerabilities are")
+                               + " ignored by Grype's built-in rules."]
+                  if (root / ".grype.yaml").exists():
+                      body += ["", "This check does not read `.grype.yaml`. Exceptions belong in `.vex/`; "
+                               "the README of reef-technologies/rt-security describes them."]
+                      warnings.append(annotation(".grype.yaml", "File not used",
+                                                 "This check does not read .grype.yaml. Exceptions belong in .vex/; "
+                                                 "the README of reef-technologies/rt-security describes them.",
+                                                 level="warning"))
+                  built = (((grype.get("descriptor") or {}).get("db") or {}).get("status") or {}).get("built")
+                  if built:
+                      body += ["", f"Vulnerability database built {built}."]
+
+              body += ["", "### Secrets in new commits", ""]
+              leaks = load(out, "gitleaks.json")
+              try:
+                  scope = (out / "gitleaks-scope.txt").read_text().strip()
+              except OSError:
+                  scope = "the new commits"
+              if leaks is None:
+                  problems.append("the secret scan did not finish; see the log")
+                  body.append("The secret scan did not finish; see the log of the earlier steps.")
+              elif leaks:
+                  problems.append(plural(len(leaks), "possible secret", "possible secrets") + " in new commits")
+                  body += [f"gitleaks scanned {scope}. Treat a real secret as leaked: rotate it first, then remove it.",
+                           "", "| Rule | File | Line | Commit | Fingerprint for `.gitleaksignore` |", "|---|---|---|---|---|"]
+                  for leak in leaks:
+                      body.append(row([leak.get("RuleID", ""), leak.get("File", ""), leak.get("StartLine", ""),
+                                       str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]))
+                      notes.append((SECRET_PRIORITY, annotation(
+                          leak.get("File", ""), f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
+                          "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))))
+              else:
+                  body.append(f"No secrets found in {scope}.")
+
+              notes.sort(key=lambda note: note[0])
+              for _, line in notes[:MAX_ANNOTATIONS]:
+                  print(line)
+              if len(notes) > MAX_ANNOTATIONS:
+                  extra = len(notes) - MAX_ANNOTATIONS
+                  warnings.insert(0, "::warning title=More findings::" + plural(extra, "more annotation was",
+                                                                                "more annotations were")
+                                  + " left out. The job summary lists every finding.")
+              # Warnings about what the base branch already has come after those about this change.
+              backlog.sort(key=lambda note: note[0])
+              warnings += [line for _, line in backlog]
+              if len(warnings) > MAX_ANNOTATIONS:
+                  extra = len(warnings) - MAX_ANNOTATIONS + 1
+                  warnings = warnings[:MAX_ANNOTATIONS - 1] + [
+                      "::warning title=More warnings::" + plural(extra, "more warning was", "more warnings were")
+                      + " left out. The job summary lists them all."]
+              for line in warnings:
+                  print(line)
+
+              if problems:
+                  head = ["## Security advisory: needs attention", ""] + [f"- {p}" for p in problems]
+                  result = "; ".join(problems)
+              elif existing:
+                  head, result = ["## Security advisory: nothing new to fix"], "nothing new to fix"
+              else:
+                  head, result = ["## Security advisory: nothing to fix"], "nothing to fix"
+              head += ["", "This check is advisory. It turns red for a vulnerability in CISA's Known Exploited "
+                       "Vulnerabilities catalogue, a critical or high vulnerability that has a fix, or a possible "
+                       "secret in the new commits. On a pull request, a vulnerability counts only if the pull request "
+                       "adds it.", ""]
+              if head_notes:
+                  head += [" ".join(head_notes), ""]
+              text = "\n".join(head + body) + "\n"
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as summary:
+                      summary.write(text)
+              else:
+                  sys.stdout.write(text)
+              print("Result: " + result)
+              sys.exit(1 if problems else 0)
+
+
+          if __name__ == "__main__":
+              main()
           POLICY
