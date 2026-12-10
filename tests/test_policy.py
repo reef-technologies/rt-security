@@ -99,22 +99,26 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("1 package from `uv.lock`", summary)
         self.assertIn("high 1, medium 1 (1 with a fix)", summary)
         self.assertIn("No secrets found in commits aaaaaaaaaaaa..bbbbbbbbbbbb.", summary)
-        self.assertNotIn("::error", stdout)
+        self.assertNotIn("<details>", summary)
+        self.assertNotIn("::", stdout)
 
     def test_fixable_high_turns_red(self):
         code, stdout, summary = self.run_policy({"matches": [match()]})
         self.assertEqual(code, 1)
         self.assertIn("- 1 vulnerability in 1 dependency", summary)
-        self.assertIn("| [GHSA-aaaa-bbbb-cccc](https://example.org/GHSA-aaaa-bbbb-cccc) (CVE-2026-0001) | High | no | 2.0.0 |",
-                      summary)
-        self.assertIn("::error file=uv.lock,title=example 1.0.0::1 vulnerability (1 high). See the job summary.", stdout)
+        self.assertIn("| example | 1.0.0 | 0 | 1 | 0 | 2.0.0 | `uv.lock` |", summary)
+        self.assertIn("<details><summary>All 1 vulnerability</summary>", summary)
+        self.assertIn("| example | 1.0.0 | [GHSA-aaaa-bbbb-cccc](https://example.org/GHSA-aaaa-bbbb-cccc) (CVE-2026-0001)"
+                      " | High | no | 2.0.0 |", summary)
+        self.assertIn("::error file=uv.lock,title=example 1.0.0::1 vulnerability (1 high). Upgrade to at least 2.0.0."
+                      " See the job summary.", stdout)
 
     def test_known_exploited_without_fix_turns_red(self):
         grype = {"matches": [match(severity="Medium", fix_state="not-fixed", versions=(), related_kev=True)]}
         code, stdout, summary = self.run_policy(grype)
         self.assertEqual(code, 1)
-        self.assertIn("| Medium | yes | no fix yet |", summary)
-        self.assertIn("1 vulnerability (1 medium), 1 known exploited.", stdout)
+        self.assertIn("| example | 1.0.0 | 0 | 0 | 1 | no fix yet | `uv.lock` |", summary)
+        self.assertIn("1 vulnerability (1 medium), 1 known exploited. No fix yet.", stdout)
 
     def test_same_cve_from_two_sources_is_one_finding(self):
         grype = {"matches": [
@@ -124,7 +128,33 @@ class PolicyTest(unittest.TestCase):
         code, _, summary = self.run_policy(grype)
         self.assertEqual(code, 1)
         self.assertIn("- 1 vulnerability in 1 dependency", summary)
+        self.assertIn("| example | 1.0.0 | 1 | 0 | 0 | 4.2.17 |", summary)
         self.assertIn("(CVE-2026-0001) | Critical | no | 4.2.17, 5.0.10 |", summary)
+
+    def test_upgrade_target_stays_on_the_current_release_line(self):
+        grype = {"matches": [
+            match(vuln_id="GHSA-1", cve="CVE-2026-0001", version="5.1.2", versions=("4.2.17", "5.0.10", "5.1.4")),
+            match(vuln_id="GHSA-2", cve="CVE-2026-0002", version="5.1.2", versions=("5.1.6",)),
+            match(vuln_id="GHSA-3", cve="CVE-2026-0003", version="5.1.2", severity="Medium", fix_state="not-fixed",
+                  versions=(), kev=True),
+        ]}
+        code, stdout, summary = self.run_policy(grype)
+        self.assertEqual(code, 1)
+        self.assertIn("| example | 5.1.2 | 0 | 2 | 1 | 5.1.6 (1 without a fix) |", summary)
+        self.assertIn("Upgrade to at least 5.1.6. 1 of them has no fix yet.", stdout)
+
+    def test_upgrade_target_prefers_final_releases(self):
+        grype = {"matches": [
+            match(name="alpha", vuln_id="GHSA-1", cve="CVE-2026-0001", versions=("2.0.0rc1", "2.0.0")),
+            match(name="beta", vuln_id="GHSA-2", cve="CVE-2026-0002", versions=("3.0.0rc1",)),
+            match(name="gamma", vuln_id="GHSA-3", cve="CVE-2026-0003", version="5.2", versions=("5.2.0", "5.2.8")),
+        ]}
+        _, _, summary = self.run_policy(grype)
+        self.assertIn("| alpha | 1.0.0 | 0 | 1 | 0 | 2.0.0 |", summary)
+        self.assertIn("| beta | 1.0.0 | 0 | 1 | 0 | 3.0.0rc1 |", summary)
+        self.assertIn("| gamma | 5.2 | 0 | 1 | 0 | 5.2.8 |", summary)
+        self.assertIn("| alpha | 1.0.0 | [GHSA-1](https://example.org/GHSA-1) (CVE-2026-0001) | High | no | 2.0.0rc1, 2.0.0 |",
+                      summary)
 
     def test_known_exploited_comes_first(self):
         grype = {"matches": [
@@ -132,9 +162,11 @@ class PolicyTest(unittest.TestCase):
             match(name="zeta", vuln_id="GHSA-kev", cve="CVE-2026-0002", severity="Low", kev=True),
             match(name="zeta", vuln_id="GHSA-high", cve="CVE-2026-0003", severity="High"),
         ]}
-        _, _, summary = self.run_policy(grype)
+        _, stdout, summary = self.run_policy(grype)
+        self.assertLess(summary.index("| zeta |"), summary.index("| alpha |"))
         self.assertLess(summary.index("GHSA-kev"), summary.index("GHSA-high"))
         self.assertLess(summary.index("GHSA-high"), summary.index("GHSA-critical"))
+        self.assertLess(stdout.index("title=zeta"), stdout.index("title=alpha"))
 
     def test_one_annotation_per_dependency_and_file(self):
         grype = {"matches": [
@@ -149,6 +181,17 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("`backend/requirements.txt`, `uv.lock`", summary)
         self.assertEqual(stdout.count("::error"), 2)
         self.assertIn("title=example 1.0.0::3 vulnerabilities (1 critical, 2 high).", stdout)
+
+    def test_annotations_are_capped_and_secrets_come_first(self):
+        grype = {"matches": [match(name=f"package{i:02}", vuln_id=f"GHSA-{i}", cve=f"CVE-2026-{i:04}")
+                             for i in range(12)]}
+        code, stdout, summary = self.run_policy(grype, leaks=[leak()])
+        self.assertEqual(code, 1)
+        errors = [line for line in stdout.splitlines() if line.startswith("::error")]
+        self.assertEqual(len(errors), 10)
+        self.assertIn("Possible secret", errors[0])
+        self.assertIn("::warning title=More findings::3 more annotations were left out.", stdout)
+        self.assertIn("- 12 vulnerabilities in 12 dependencies", summary)
 
     def test_secret_turns_red_without_printing_it(self):
         code, stdout, summary = self.run_policy({"matches": []}, leaks=[leak()])

@@ -19,7 +19,9 @@ A reusable workflow for pull requests and pushes to the default branch:
 
 The check is advisory: it is not meant to be a required check and it does not gate deploys.
 It needs no secrets and uploads nothing, so it also runs on pull requests opened by Dependabot and from forks.
-The job summary lists every finding that turned the check red and counts the others.
+The job summary lists each dependency that turned the check red, with the lowest version that fixes all its
+vulnerabilities, followed by the full list of those vulnerabilities; other findings are only counted.
+The most urgent findings, at most 10, are also shown as annotations.
 
 ### Use
 

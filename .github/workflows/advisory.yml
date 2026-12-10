@@ -129,6 +129,9 @@ jobs:
           SEVERITIES = ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
           RANK = {severity: index for index, severity in enumerate(SEVERITIES)}
           LOWEST = len(RANK)
+          # GitHub shows at most 10 error annotations per step and drops the rest.
+          MAX_ANNOTATIONS = 10
+          SECRET_PRIORITY = (-1, -1)
 
 
           def load(name):
@@ -143,15 +146,19 @@ jobs:
               return text.replace(":", "%3A").replace(",", "%2C") if prop else text
 
 
-          def annotate(path, title, message, line=None):
+          def annotation(path, title, message, line=None):
               props = f"file={escape(path, prop=True)}"
               if line:
                   props += f",line={int(line)}"
-              print(f"::error {props},title={escape(title, prop=True)}::{escape(message)}")
+              return f"::error {props},title={escape(title, prop=True)}::{escape(message)}"
 
 
           def cell(text):
               return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+          def row(cells):
+              return "| " + " | ".join(cell(c) for c in cells) + " |"
 
 
           def plural(count, one, many):
@@ -159,7 +166,14 @@ jobs:
 
 
           def version_key(version):
-              return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", version)]
+              """Order versions numerically; a final release sorts after its pre-releases."""
+              match = re.match(r"v?(\d+(?:\.\d+)*)(.*)", version)
+              release, suffix = (match.group(1), match.group(2)) if match else ("", version)
+              numbers = [int(n) for n in release.split(".")] if release else []
+              while len(numbers) > 1 and numbers[-1] == 0:
+                  numbers.pop()
+              final = not re.match(r"[.-]?(a|alpha|b|beta|c|rc|pre|preview|dev)\d*", suffix, re.IGNORECASE)
+              return numbers, final, [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", suffix)]
 
 
           def merge_matches(matches):
@@ -209,7 +223,26 @@ jobs:
               return text + (" (" + ", ".join(aliases) + ")" if aliases else "")
 
 
+          def upgrade_target(findings, current):
+              """Lowest version that fixes every finding, judged by the fix versions.
+
+              For each finding take its lowest fix above the current version, so
+              that a fix on the current release line wins over a newer line, and
+              a final release wins over a pre-release.
+              """
+              targets, unfixed = [], 0
+              for finding in findings:
+                  newer = [v for v in finding["fixed_in"] if version_key(v) > version_key(current)]
+                  if newer:
+                      finals = [v for v in newer if version_key(v)[1]]
+                      targets.append(min(finals or newer, key=version_key))
+                  else:
+                      unfixed += 1
+              return (max(targets, key=version_key) if targets else ""), unfixed
+
+
           problems = []
+          notes = []
           body = ["### Dependencies", ""]
 
           sbom, grype = load("sbom.json"), load("grype.json")
@@ -227,33 +260,45 @@ jobs:
 
               findings = merge_matches(grype.get("matches", []))
               failing = [f for f in findings if is_failing(f)]
-              worst = {}
+              dependencies = {}
               for f in failing:
-                  dependency = (f["package"], f["version"])
-                  worst[dependency] = min(worst.get(dependency, (True, LOWEST)), urgency(f))
-              failing.sort(key=lambda f: (worst[(f["package"], f["version"])], f["package"],
-                                          version_key(f["version"]), urgency(f), sorted(f["ids"])))
-              if failing:
+                  dependencies.setdefault((f["package"], f["version"]), []).append(f)
+              ordered = sorted(dependencies.items(),
+                               key=lambda item: (min(urgency(f) for f in item[1]), item[0][0], version_key(item[0][1])))
+              if ordered:
                   problems.append(plural(len(failing), "vulnerability", "vulnerabilities") + " in "
-                                  + plural(len(worst), "dependency", "dependencies"))
-                  body += ["", "| Package | Version | Vulnerability | Severity | Known exploited | Fixed in | Found in |",
+                                  + plural(len(ordered), "dependency", "dependencies"))
+                  body += ["", "| Package | Version | Critical | High | Known exploited | Upgrade to at least | Found in |",
                            "|---|---|---|---|---|---|---|"]
-                  locations = {}
-                  for f in failing:
-                      fixed_in = ", ".join(sorted(f["fixed_in"], key=version_key)) or "no fix yet"
-                      cells = [f["package"], f["version"], display_id(f), f["severity"], "yes" if f["kev"] else "no",
-                               fixed_in, ", ".join(f"`{p}`" for p in sorted(f["paths"]))]
-                      body.append("| " + " | ".join(cell(c) for c in cells) + " |")
-                      for path in f["paths"]:
-                          locations.setdefault((path, f["package"], f["version"]), []).append(f)
-                  for (path, package, version), items in sorted(locations.items()):
-                      parts = [f"{sum(i['severity'] == s for i in items)} {s.lower()}"
-                               for s in SEVERITIES if any(i["severity"] == s for i in items)]
+                  details = []
+                  for (package, version), items in ordered:
+                      items.sort(key=lambda f: (urgency(f), sorted(f["ids"])))
+                      known_exploited = sum(f["kev"] for f in items)
+                      target, unfixed = upgrade_target(items, version)
+                      upgrade = target or "no fix yet"
+                      if target and unfixed:
+                          upgrade += f" ({unfixed} without a fix)"
+                      paths = sorted(set().union(*(f["paths"] for f in items)))
+                      body.append(row([package, version, sum(f["severity"] == "Critical" for f in items),
+                                       sum(f["severity"] == "High" for f in items), known_exploited, upgrade,
+                                       ", ".join(f"`{p}`" for p in paths)]))
+                      parts = [f"{sum(f['severity'] == s for f in items)} {s.lower()}"
+                               for s in SEVERITIES if any(f["severity"] == s for f in items)]
                       message = plural(len(items), "vulnerability", "vulnerabilities") + " (" + ", ".join(parts) + ")"
-                      known_exploited = sum(i["kev"] for i in items)
                       if known_exploited:
                           message += f", {known_exploited} known exploited"
-                      annotate(path, f"{package} {version}", message + ". See the job summary.")
+                      message += f". Upgrade to at least {target}." if target else ". No fix yet."
+                      if target and unfixed:
+                          message += f" {unfixed} of them {'has' if unfixed == 1 else 'have'} no fix yet."
+                      for path in paths:
+                          notes.append((min(urgency(f) for f in items),
+                                        annotation(path, f"{package} {version}", message + " See the job summary.")))
+                      for f in items:
+                          details.append(row([package, version, display_id(f), f["severity"], "yes" if f["kev"] else "no",
+                                              ", ".join(sorted(f["fixed_in"], key=version_key)) or "no fix yet"]))
+                  body += ["", "<details><summary>All " + plural(len(failing), "vulnerability", "vulnerabilities")
+                           + "</summary>", "", "| Package | Version | Vulnerability | Severity | Known exploited | Fixed in |",
+                           "|---|---|---|---|---|---|"] + details + ["", "</details>"]
 
               counts = {}
               for f in findings:
@@ -290,13 +335,21 @@ jobs:
               body += [f"gitleaks scanned {scope}. Treat a real secret as leaked: rotate it first, then remove it.",
                        "", "| Rule | File | Line | Commit | Fingerprint for `.gitleaksignore` |", "|---|---|---|---|---|"]
               for leak in leaks:
-                  cells = [leak.get("RuleID", ""), leak.get("File", ""), leak.get("StartLine", ""),
-                           str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]
-                  body.append("| " + " | ".join(cell(c) for c in cells) + " |")
-                  annotate(leak.get("File", ""), f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
-                           "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))
+                  body.append(row([leak.get("RuleID", ""), leak.get("File", ""), leak.get("StartLine", ""),
+                                   str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]))
+                  notes.append((SECRET_PRIORITY, annotation(
+                      leak.get("File", ""), f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
+                      "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))))
           else:
               body.append(f"No secrets found in {scope}.")
+
+          notes.sort(key=lambda note: note[0])
+          for _, line in notes[:MAX_ANNOTATIONS]:
+              print(line)
+          if len(notes) > MAX_ANNOTATIONS:
+              extra = len(notes) - MAX_ANNOTATIONS
+              print("::warning title=More findings::" + plural(extra, "more annotation was", "more annotations were")
+                    + " left out. The job summary lists every finding.")
 
           if problems:
               head = ["## Security advisory: needs attention", ""] + [f"- {p}" for p in problems]
