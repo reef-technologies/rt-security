@@ -176,26 +176,37 @@ jobs:
               return numbers, final, [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", suffix)]
 
 
-          def merge_matches(matches):
-              """One finding per package, version and vulnerability.
+          def match_ids(match):
+              related = match.get("relatedVulnerabilities") or []
+              return {match["vulnerability"]["id"]} | {r["id"] for r in related if r.get("id")}
+
+
+          def match_key(match):
+              """Package, version and vulnerability; a CVE identifier when there is one.
 
               Grype can report one vulnerability twice, from GitHub's advisory
               database and from NVD. Such matches share a CVE identifier.
               """
+              cves = sorted(i for i in match_ids(match) if i.startswith("CVE-"))
+              pkg = match["artifact"]
+              return pkg["name"], pkg.get("version", ""), cves[0] if cves else match["vulnerability"]["id"]
+
+
+          def merge_matches(matches):
+              """One finding per package, version and vulnerability."""
               findings = {}
               for match in matches:
                   vuln, pkg = match["vulnerability"], match["artifact"]
                   related = match.get("relatedVulnerabilities") or []
-                  ids = {vuln["id"]} | {r["id"] for r in related if r.get("id")}
-                  cves = sorted(i for i in ids if i.startswith("CVE-"))
-                  key = (pkg["name"], pkg.get("version", ""), cves[0] if cves else vuln["id"])
+                  key = match_key(match)
                   severity = vuln.get("severity") or "Unknown"
                   fix = vuln.get("fix") or {}
                   finding = findings.setdefault(key, {
-                      "package": pkg["name"], "version": pkg.get("version", ""), "ids": set(), "links": {},
-                      "severity": severity, "kev": False, "fixed": False, "fixed_in": set(), "paths": set(),
+                      "key": key, "package": pkg["name"], "version": pkg.get("version", ""), "ids": set(),
+                      "links": {}, "severity": severity, "kev": False, "fixed": False, "fixed_in": set(),
+                      "paths": set(),
                   })
-                  finding["ids"] |= ids
+                  finding["ids"] |= match_ids(match)
                   if vuln.get("dataSource"):
                       finding["links"][vuln["id"]] = vuln["dataSource"]
                   if RANK.get(severity, LOWEST) < RANK.get(finding["severity"], LOWEST):
@@ -258,7 +269,9 @@ jobs:
               else:
                   body.append("No lockfile or dependency manifest was found.")
 
-              findings = merge_matches(grype.get("matches", []))
+              # An ignore rule names one identifier; drop the duplicate under the other one too.
+              ignored = {match_key(m) for m in grype.get("ignoredMatches") or []}
+              findings = [f for f in merge_matches(grype.get("matches", [])) if f["key"] not in ignored]
               failing = [f for f in findings if is_failing(f)]
               dependencies = {}
               for f in failing:
@@ -314,9 +327,9 @@ jobs:
                               part += f" ({with_fix} with a fix)"
                           parts.append(part)
                   body += ["", "Other findings, which do not turn the check red: " + ", ".join(parts) + "."]
-              ignored = len(grype.get("ignoredMatches") or [])
               if ignored:
-                  body += ["", plural(ignored, "match was", "matches were") + " ignored by the Grype configuration."]
+                  body += ["", plural(len(ignored), "vulnerability is", "vulnerabilities are")
+                           + " ignored by the Grype configuration (`.grype.yaml`)."]
               built = (((grype.get("descriptor") or {}).get("db") or {}).get("status") or {}).get("built")
               if built:
                   body += ["", f"Vulnerability database built {built}."]

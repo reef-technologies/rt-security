@@ -210,7 +210,17 @@ class PolicyTest(unittest.TestCase):
     def test_ignored_matches_are_reported(self):
         code, _, summary = self.run_policy({"matches": [], "ignoredMatches": [match()]})
         self.assertEqual(code, 0)
-        self.assertIn("1 match was ignored by the Grype configuration.", summary)
+        self.assertIn("1 vulnerability is ignored by the Grype configuration (`.grype.yaml`).", summary)
+
+    def test_ignoring_one_identifier_hides_the_duplicate(self):
+        # .grype.yaml ignores the GHSA record; Grype still reports the NVD record of the same CVE.
+        grype = {"matches": [match(vuln_id="CVE-2026-0001", severity="Critical")],
+                 "ignoredMatches": [match(vuln_id="GHSA-aaaa-bbbb-cccc")]}
+        code, _, summary = self.run_policy(grype)
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to fix", summary)
+        self.assertIn("1 vulnerability is ignored", summary)
+        self.assertNotIn("Other findings", summary)
 
     def test_empty_repository(self):
         code, _, summary = self.run_policy({"matches": []}, sbom={"artifacts": []})

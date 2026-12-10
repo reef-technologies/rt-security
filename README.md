@@ -50,15 +50,26 @@ add `reef-technologies/rt-security/.github/workflows/advisory.yml@*` to the allo
 
 ### When the check is red
 
-- **Vulnerable dependency:** upgrade to a version listed under "Fixed in".
+- **Vulnerable dependency:** upgrade to the version under "Upgrade to at least".
   Dependabot security updates often have a pull request ready.
 - **Possible secret:** if it is real, treat it as leaked. Rotate it first, then remove it from the code.
   Deleting the commit is not enough; it stays reachable on GitHub.
-- **False positive:**
-  - for a secret, add its fingerprint from the job summary to `.gitleaksignore`,
-    or end the line with a `gitleaks:allow` comment;
-  - for a vulnerability, add an ignore rule with a reason to `.grype.yaml` in the repository root.
-    The job summary reports how many matches were ignored.
+- **False positive or accepted risk in a dependency:** add an ignore rule with a reason
+  to `.grype.yaml` in the repository root. Either the GHSA or the CVE identifier works;
+  the check also drops the same vulnerability reported under the other one.
+
+  ```yaml
+  ignore:
+    - vulnerability: GHSA-xxxx-xxxx-xxxx
+      reason: The affected function is not used.
+    - package:
+        name: example-package
+      reason: Development tool, not deployed.
+  ```
+
+  The job summary reports how many vulnerabilities are ignored.
+- **False positive for a secret:** add the fingerprint from the job summary to `.gitleaksignore`,
+  or end the line with a `gitleaks:allow` comment.
 
 ### Versions
 

@@ -21,6 +21,31 @@ jobs:
       - name: Run the tests
         run: python3 tests/test_policy.py
 
+  secret-scan:
+    name: Secret scan tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install gitleaks as pinned in the advisory workflow
+        run: |
+          set -euo pipefail
+          workflow=.github/workflows/advisory.yml
+          version="$(sed -n 's/^ *GITLEAKS_VERSION: "\(.*\)"$/\1/p' "$workflow")"
+          sha256="$(sed -n 's/^ *GITLEAKS_SHA256: \([0-9a-f]*\)$/\1/p' "$workflow")"
+          dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/archive.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz"
+          echo "$sha256  $dir/archive.tar.gz" | sha256sum --check --strict --quiet -
+          tar -xzf "$dir/archive.tar.gz" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Run the tests
+        run: python3 tests/test_secret_scan.py -v
+
   advisory:
     name: Advisory check on this repository
     uses: ./.github/workflows/advisory.yml
