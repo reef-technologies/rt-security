@@ -3,7 +3,9 @@
 They build collector archives for one host, run the central scan with stand-ins
 for Grype and Syft, and read what it writes. The stand-ins take their matches
 from the SBOMs themselves: an SBOM here carries a "fake_matches" list, and the
-fake Grype returns the matches whose package is still in the SBOM.
+fake Grype returns the matches whose package is still in the SBOM. The
+repository is a git repository with two commits: the one the host runs and a
+newer one on the default branch.
 """
 
 import io
@@ -20,6 +22,9 @@ SCAN = Path(__file__).resolve().parent.parent / "scan" / "central_scan.py"
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
 RUNNING, NEWEST = "6.8.0-60-generic", "6.8.0-155-generic"
 APP_IMAGE, NEW_APP_IMAGE, DB_IMAGE = "sha256:" + "a" * 64, "sha256:" + "b" * 64, "sha256:" + "c" * 64
+NOT_FIXED = "not fixed on the default branch"
+FIXED_NOT_DEPLOYED = "fixed on the default branch, not deployed"
+FROM_IMAGE = "base image or build: rebuild with --pull"
 FAKE_GRYPE = """import json, sys
 sbom = json.load(sys.stdin)
 names = {a["name"] for a in sbom.get("artifacts", [])}
@@ -48,8 +53,10 @@ def match(name, version, vuln, severity="High", fixed_in=(), kev=False, purl=Non
 
 
 def sbom(*matches, extra=()):
-    names = {(m["artifact"]["name"], m["artifact"]["purl"]) for m in matches} | set(extra)
-    return {"artifacts": [{"id": f"id-{name}", "name": name, "purl": purl} for name, purl in sorted(names)],
+    """An SBOM with the packages of the matches and the extra (name, version, purl) packages."""
+    packages = {(m["artifact"]["name"], m["artifact"]["version"], m["artifact"]["purl"]) for m in matches}
+    return {"artifacts": [{"id": f"id-{name}-{version}", "name": name, "version": version, "purl": purl}
+                          for name, version, purl in sorted(packages | set(extra))],
             "artifactRelationships": [], "fake_matches": list(matches)}
 
 
@@ -57,29 +64,33 @@ def deb(name, version, source="linux"):
     return f"pkg:deb/ubuntu/{name}@{version}?arch=amd64&distro=ubuntu-24.04&upstream={source}"
 
 
+def kernel_match(name, version, vuln, severity, fixed_in=(), kev=False, source="linux"):
+    return match(name, version, vuln, severity, fixed_in, kev=kev, purl=deb(name, version, source))
+
+
 HOST_SBOM = sbom(
-    match(f"linux-modules-{RUNNING}", "6.8.0-60.63", "CVE-2026-1000", "High", ("6.8.0-61.64",), kev=True,
-          purl=deb(f"linux-modules-{RUNNING}", "6.8.0-60.63")),
-    match(f"linux-modules-{RUNNING}", "6.8.0-60.63", "CVE-2026-1001", "Critical", ("6.8.0-61.64",),
-          purl=deb(f"linux-modules-{RUNNING}", "6.8.0-60.63")),
-    match(f"linux-modules-{NEWEST}", "6.8.0-155.155", "CVE-2026-1002", "Medium",
-          purl=deb(f"linux-modules-{NEWEST}", "6.8.0-155.155")),
-    match("linux-tools-common", "6.8.0-155.155", "CVE-2026-1003", "Critical", ("6.8.0-156.156",),
-          purl=deb("linux-tools-common", "6.8.0-155.155")),
-    match("linux-firmware", "20240318", "CVE-2026-1004", "High", ("20240318.1",),
-          purl=deb("linux-firmware", "20240318", source="linux-firmware")),
+    kernel_match(f"linux-modules-{RUNNING}", "6.8.0-60.63", "CVE-2026-1000", "High", ("6.8.0-61.64",), kev=True),
+    kernel_match(f"linux-modules-{RUNNING}", "6.8.0-60.63", "CVE-2026-1001", "Critical", ("6.8.0-61.64",)),
+    kernel_match(f"linux-modules-{NEWEST}", "6.8.0-155.155", "CVE-2026-1002", "Medium"),
+    kernel_match("linux-tools-common", "6.8.0-155.155", "CVE-2026-1003", "Critical", ("6.8.0-156.156",)),
+    kernel_match("linux-firmware", "20240318", "CVE-2026-1004", "High", ("20240318.1",), source="linux-firmware"),
 )
-APP_SBOM = sbom(
-    match("django", "5.2", "GHSA-dj01", "High", ("5.2.20",), cve="CVE-2026-2001"),
-    match("pillow", "11.2.1", "GHSA-pi01", "Critical", ("11.3.0",), cve="CVE-2026-2002"),
-    match("starlette", "0.37.2", "GHSA-86qp-5c8j-p5mr", "High", ("1.0.1",), kev=True, cve="CVE-2026-48710"),
-    match("libc6", "2.36-9", "CVE-2026-2004", "High", ("2.36-10",), purl=deb("libc6", "2.36-9", "glibc")),
-)
-NEW_APP_SBOM = sbom(*[m for m in APP_SBOM["fake_matches"] if m["artifact"]["name"] != "django"],
-                    extra=[("django", "pkg:pypi/django@5.2.20")])
+DJANGO = match("django", "5.2", "GHSA-dj01", "High", ("5.2.20",), cve="CVE-2026-2001")
+PILLOW_FIXED_IN_11_3 = match("pillow", "11.2.1", "GHSA-pi01", "Critical", ("11.3.0",), cve="CVE-2026-2002")
+PILLOW_FIXED_IN_13 = match("pillow", "11.2.1", "GHSA-pi02", "High", ("13.0.0",), cve="CVE-2026-2003")
+PILLOW_11_3 = match("pillow", "11.3.0", "GHSA-pi02", "High", ("13.0.0",), cve="CVE-2026-2003")
+STARLETTE = match("starlette", "0.37.2", "GHSA-86qp-5c8j-p5mr", "High", ("1.0.1",), kev=True, cve="CVE-2026-48710")
+# A copy that the base image's setuptools vendors: no lockfile has it.
+VENDORED = match("jaraco-context", "5.3.0", "GHSA-ja01", "High", ("6.1.0",), cve="CVE-2026-2005")
+LIBC = match("libc6", "2.36-9", "CVE-2026-2004", "High", ("2.36-10",), purl=deb("libc6", "2.36-9", "glibc"))
+DJANGO_5_2_20 = ("django", "5.2.20", "pkg:pypi/django@5.2.20")
+
+# The lockfiles of the commit the host runs, and of the default branch, which upgraded django and pillow.
+DEPLOYED_SBOM = sbom(DJANGO, PILLOW_FIXED_IN_11_3, PILLOW_FIXED_IN_13, STARLETTE)
+HEAD_SBOM = sbom(PILLOW_11_3, STARLETTE, extra=[DJANGO_5_2_20])
+APP_SBOM = sbom(DJANGO, PILLOW_FIXED_IN_11_3, PILLOW_FIXED_IN_13, STARLETTE, VENDORED, LIBC)
+NEW_APP_SBOM = sbom(PILLOW_11_3, STARLETTE, VENDORED, LIBC, extra=[DJANGO_5_2_20])
 DB_SBOM = sbom(match("libpq5", "16.1", "CVE-2026-3001", "Critical", ("16.2",), purl=deb("libpq5", "16.1", "postgresql")))
-REPOSITORY_SBOM = sbom(match("pillow", "11.2.1", "GHSA-pi01", "Critical", ("11.3.0",), cve="CVE-2026-2002"),
-                       extra=[("django", "pkg:pypi/django@5.2.20")])
 STARLETTE_VEX = {
     "@context": "https://openvex.dev/ns/v0.2.0", "@id": "https://example.org/vex", "author": "Test",
     "timestamp": "2026-12-10T09:00:00Z", "version": 1,
@@ -89,12 +100,18 @@ STARLETTE_VEX = {
 }
 
 
+def git(checkout, *args):
+    command = ["git", "-C", str(checkout), "-c", "user.name=Test", "-c", "user.email=test@example.org",
+               "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+
 def container(name, image, service):
     return {"name": f"/{name}", "image_id": image, "image_ref": name,
             "labels": {"com.docker.compose.project": "app", "com.docker.compose.service": service}}
 
 
-def record(collected, app_image, app_sbom, with_db_sbom=True):
+def record(collected, app_image, app_sbom, revision, with_db_sbom=True):
     files = {
         "facts.txt": f"host_id=demo\ncollected_at={collected:%Y-%m-%dT%H:%M:%SZ}\nkernel_running={RUNNING}\n"
                      "reboot_required=yes\n",
@@ -109,7 +126,7 @@ def record(collected, app_image, app_sbom, with_db_sbom=True):
             {"image_id": app_image, "repo_tags": ["project/app:latest"], "deploy_sha": "",
              "labels": {"com.docker.compose.project": "app",
                         "org.opencontainers.image.source": "https://github.com/acme/app",
-                        "org.opencontainers.image.revision": "0123456789abcdef"}},
+                        "org.opencontainers.image.revision": revision}},
             {"image_id": DB_IMAGE, "repo_tags": ["postgres:16-alpine"], "labels": None})) + "\n",
         "host-packages.syft.json": HOST_SBOM,
         f"images/{app_image[7:]}.syft.json": app_sbom,
@@ -138,8 +155,15 @@ class CentralScanTest(unittest.TestCase):
         (self.tmp / "assets.json").write_text(json.dumps(ASSETS))
         checkout = self.tmp / "repos" / "acme" / "app"
         (checkout / ".vex").mkdir(parents=True)
+        git(checkout, "init", "-q", "-b", "master")
         (checkout / ".vex" / "starlette.json").write_text(json.dumps(STARLETTE_VEX))
-        (checkout / "fake-sbom.json").write_text(json.dumps(REPOSITORY_SBOM))
+        (checkout / "fake-sbom.json").write_text(json.dumps(DEPLOYED_SBOM))
+        git(checkout, "add", "-A")
+        git(checkout, "commit", "-q", "-m", "Deployed")
+        self.deployed = git(checkout, "rev-parse", "HEAD")
+        (checkout / "fake-sbom.json").write_text(json.dumps(HEAD_SBOM))
+        git(checkout, "commit", "-q", "-am", "Upgrade django and pillow")
+        self.head = git(checkout, "rev-parse", "HEAD")
         self.store = self.tmp / "store"
         self.state = None
 
@@ -158,26 +182,30 @@ class CentralScanTest(unittest.TestCase):
         return current, json.loads(self.state.read_text())["findings"], (out / "summary.md").read_text()
 
     @staticmethod
-    def find(findings, package, asset=None):
-        found = [f for f in findings if f["package"] == package and (asset is None or f["asset"] == asset)]
+    def find(findings, package, vulnerability=None):
+        found = [f for f in findings if f["package"] == package
+                 and (vulnerability is None or f["vulnerability"] == vulnerability)]
         return found[0] if len(found) == 1 else found
 
     def test_one_run(self):
-        write_archive(self.store, NOW - timedelta(hours=2), record(NOW - timedelta(hours=2), APP_IMAGE, APP_SBOM))
+        write_archive(self.store, NOW - timedelta(hours=2),
+                      record(NOW - timedelta(hours=2), APP_IMAGE, APP_SBOM, self.deployed))
         current, state, summary = self.scan(NOW)
         findings = current["findings"]
 
         kernel = self.find(findings, "kernel")
         self.assertEqual((kernel["class"], kernel["asset"], kernel["owner"]), ("A", "host", "alice"))
-        self.assertEqual(kernel["fix"], f"reboot into {NEWEST}")
+        self.assertEqual((kernel["fix"], kernel["upgrade"]), ("host: reboot", NEWEST))
         self.assertEqual(self.find(findings, "linux-tools-common"), [])
         self.assertEqual(self.find(findings, "linux-firmware")["class"], "B")
 
         django = self.find(findings, "django")
         self.assertEqual((django["asset"], django["owner"], django["class"]), ("app/web", "bob", "B"))
-        self.assertEqual(django["where"], "fixed on the default branch, not deployed")
-        self.assertEqual(self.find(findings, "pillow")["where"], "not fixed on the default branch")
-        self.assertEqual(self.find(findings, "libc6")["where"], "base image: rebuild with --pull")
+        self.assertEqual(django["where"], FIXED_NOT_DEPLOYED)
+        self.assertEqual(self.find(findings, "pillow", "CVE-2026-2002")["where"], FIXED_NOT_DEPLOYED)
+        self.assertEqual(self.find(findings, "pillow", "CVE-2026-2003")["where"], NOT_FIXED)
+        self.assertEqual(self.find(findings, "jaraco-context")["where"], FROM_IMAGE)
+        self.assertEqual(self.find(findings, "libc6")["where"], FROM_IMAGE)
         libpq = self.find(findings, "libpq5")
         self.assertEqual((libpq["where"], libpq["owner"], libpq["asset"]),
                          ("third-party image: bump its pin", "bob", "app/db"))
@@ -191,30 +219,52 @@ class CentralScanTest(unittest.TestCase):
         self.assertEqual(self.find(findings, "base-files"), [])
 
         self.assertTrue(all(s["status"] in ("open", "excepted") for s in state.values()))
+        self.assertEqual(current["hosts"][0]["notes"], [])
         self.assertIn("| demo | alice |", summary)
         self.assertIn(f"Running kernel {RUNNING}; newest installed {NEWEST}; a reboot is required.", summary)
-        self.assertIn("| app/web | `project/app:latest` | acme/app | acme/app 0123456789ab |", summary)
+        self.assertIn(f"| app/web | `project/app:latest` | acme/app | acme/app {self.deployed[:12]} | {self.head[:12]} |",
+                      summary)
+        self.assertIn(f"| kernel | {RUNNING} | 2: 1 critical, 1 high, 1 known exploited | 1 | {NEWEST} | host: reboot |",
+                      summary)
+        self.assertIn(f"| pillow | 11.2.1 | 2: CVE-2026-2002, CVE-2026-2003 | 0 | 13.0.0 | {NOT_FIXED}"
+                      " (1 of 2 fixed there, not deployed) |", summary)
         self.assertIn("#### Hidden by exceptions", summary)
         self.assertIn("`acme/app:.vex/starlette.json`", summary)
 
     def test_deployed_fix_closes_the_finding(self):
-        write_archive(self.store, NOW - timedelta(hours=2), record(NOW - timedelta(hours=2), APP_IMAGE, APP_SBOM))
+        write_archive(self.store, NOW - timedelta(hours=2),
+                      record(NOW - timedelta(hours=2), APP_IMAGE, APP_SBOM, self.deployed))
         self.scan(NOW)
         later = NOW + timedelta(days=1)
         # The database image was uploaded the day before, so this archive lacks its SBOM.
         write_archive(self.store, later - timedelta(hours=1),
-                      record(later - timedelta(hours=1), NEW_APP_IMAGE, NEW_APP_SBOM, with_db_sbom=False))
+                      record(later - timedelta(hours=1), NEW_APP_IMAGE, NEW_APP_SBOM, self.head, with_db_sbom=False))
         current, state, summary = self.scan(later)
-        closed = [s for s in state.values() if s["status"] == "closed"]
-        self.assertEqual([(s["package"], s["closed"]) for s in closed], [("django", "2026-12-11T12:00:00Z")])
+        closed = sorted((s["package"], s["vulnerability"], s["closed"]) for s in state.values() if s["status"] == "closed")
+        self.assertEqual(closed, [("django", "CVE-2026-2001", "2026-12-11T12:00:00Z"),
+                                  ("pillow", "CVE-2026-2002", "2026-12-11T12:00:00Z")])
+        # The upgrade to 11.3.0 does not fix this one: it stays open since the first day.
         pillow = self.find(current["findings"], "pillow")
-        self.assertEqual(pillow["first_seen"], "2026-12-10T12:00:00Z")
+        self.assertEqual((pillow["version"], pillow["first_seen"], pillow["where"]),
+                         ("11.3.0", "2026-12-10T12:00:00Z", NOT_FIXED))
         self.assertEqual(self.find(current["findings"], "libpq5")["where"], "third-party image: bump its pin")
         self.assertIn("#### Closed in this run", summary)
         self.assertIn("| app/web | django | 5.2 | CVE-2026-2001 | B | 2026-12-10 |", summary)
 
+    def test_commit_the_clone_does_not_have(self):
+        write_archive(self.store, NOW - timedelta(hours=2),
+                      record(NOW - timedelta(hours=2), APP_IMAGE, APP_SBOM, "deadbeefdeadbeef"))
+        current, _, _ = self.scan(NOW)
+        self.assertEqual(current["hosts"][0]["notes"],
+                         ["The image of app/web was built from deadbeefdead, which acme/app does not have:"
+                          " its dependencies are compared with the default branch only."])
+        # Only the default branch is known, so nothing counts as merged but not deployed.
+        self.assertEqual({f["where"] for f in current["findings"]
+                          if f["asset"] == "app/web" and f.get("status", "open") == "open"}, {FROM_IMAGE})
+
     def test_silent_host_freezes_its_findings(self):
-        write_archive(self.store, NOW - timedelta(hours=2), record(NOW - timedelta(hours=2), APP_IMAGE, APP_SBOM))
+        write_archive(self.store, NOW - timedelta(hours=2),
+                      record(NOW - timedelta(hours=2), APP_IMAGE, APP_SBOM, self.deployed))
         self.scan(NOW)
         current, state, summary = self.scan(NOW + timedelta(days=4))
         self.assertEqual(current["hosts"], [])

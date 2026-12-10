@@ -14,10 +14,11 @@ Usage:
 
   --store   a copy of the store's hosts/ prefix, with hosts/ at its top
   --assets  the asset map: owners, and the repository of each Compose project
-  --repos   checkouts of the repositories' default branches, as <owner>/<name>/.
-            Their .vex/ applies to the images of their Compose projects, and
-            their lockfiles tell a fix that is merged but not deployed from a
-            missing one.
+  --repos   clones of the repositories, as <owner>/<name>/, with the default
+            branch checked out. Their .vex/ applies to the images of their
+            Compose projects. The lockfiles of the commit an image was built
+            from and of the default branch tell a fix that is merged but not
+            deployed from a missing one.
   --rules   a checkout of rt-security-state, for vex/<host-id>/ and vex/global/
   --state   state.json of the previous run
   --now     the time of the run in ISO 8601; the current time by default
@@ -47,10 +48,16 @@ SOURCE_LABEL = "org.opencontainers.image.source"
 REVISION_LABEL = "org.opencontainers.image.revision"
 PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
-# Package types that come from a project's lockfiles rather than from its base image.
-LOCKFILE_TYPES = {"pypi", "npm", "golang", "cargo", "gem", "maven", "composer", "nuget", "pub", "hex"}
 # Source packages named linux* that are not the kernel.
 NOT_KERNEL_SOURCES = {"linux-firmware", "linux-base", "linux-atm"}
+# Where the fix of an image finding has to come from.
+NOT_FIXED = "not fixed on the default branch"
+FIXED_NOT_DEPLOYED = "fixed on the default branch, not deployed"
+FROM_IMAGE = "base image or build: rebuild with --pull"
+THIRD_PARTY = "third-party image: bump its pin"
+NO_REPOSITORY = "no repository to compare with"
+# A commit as an image's revision label or DEPLOY_SHA names it.
+COMMIT = re.compile(r"[0-9a-f]{7,40}")
 
 
 def load_policy():
@@ -208,11 +215,32 @@ def repository_name(url):
     return f"{match.group(1)}/{match.group(2)}".lower() if match else ""
 
 
+def purl_identity(purl):
+    """Type, namespace and name of a package URL, spelt the same in an image and in a lockfile, or None."""
+    parsed = P["parse_purl"](purl)
+    return (parsed[0], parsed[1].lower(), parsed[2].lower()) if parsed else None
+
+
+def finding_key(finding):
+    """A finding's package and vulnerability, without the version."""
+    return purl_identity(purl_of(finding)) or ("", "", finding["package"].lower()), finding["key"][2]
+
+
+def sbom_packages(sbom):
+    """Identity and version of every package in a Syft SBOM."""
+    packages = set()
+    for artifact in json.loads(sbom).get("artifacts", []):
+        identity = purl_identity(artifact.get("purl", ""))
+        if identity:
+            packages.add((identity, artifact.get("version", "")))
+    return packages
+
+
 class Repositories:
-    """What the default branch of each repository in the asset map says."""
+    """What each repository in the asset map says: its default branch, and the commits that hosts run."""
 
     def __init__(self, checkouts, work):
-        self.checkouts, self.work, self.cache = checkouts, work, {}
+        self.checkouts, self.work, self.cache, self.commits = checkouts, work, {}, {}
 
     def get(self, name):
         if not name or not self.checkouts:
@@ -225,11 +253,33 @@ class Repositories:
                 exceptions, broken = P["read_exceptions"](checkout)
                 for exception in exceptions:
                     exception["source"] = name
-                findings, _ = P["scan_findings"](grype(syft(checkout, self.work), self.work))
-                info = {"name": name, "exceptions": exceptions, "broken": broken, "head": git_head(checkout),
-                        "keys": {P["vulnerability_key"](f) for f in findings}}
+                sbom = syft(checkout, self.work)
+                findings, _ = P["scan_findings"](grype(sbom, self.work))
+                info = {"name": name, "checkout": checkout, "exceptions": exceptions, "broken": broken,
+                        "head": git_head(checkout), "keys": {finding_key(f) for f in findings},
+                        "packages": sbom_packages(sbom)}
             self.cache[name] = info
         return self.cache[name]
+
+    def packages_at(self, name, commit):
+        """The packages in the lockfiles of one commit, or None when the clone does not have it."""
+        info = self.get(name)
+        if not info or not COMMIT.fullmatch(commit):
+            return None
+        if info["head"].startswith(commit):
+            return info["packages"]
+        if (name, commit) not in self.commits:
+            self.commits[name, commit] = None
+            target = Path(tempfile.mkdtemp(dir=self.work))
+            result = subprocess.run(["git", "-C", str(info["checkout"]), "archive", "--format=tar",
+                                     f"--output={target / 'commit.tar'}", commit + "^{commit}"],
+                                    capture_output=True, check=False)
+            if result.returncode == 0:
+                with tarfile.open(target / "commit.tar") as archive:
+                    archive.extractall(target / "tree", filter="data")
+                progress(f"commit {commit[:12]} of {name}")
+                self.commits[name, commit] = sbom_packages(syft(target / "tree", self.work))
+        return self.commits[name, commit]
 
 
 def rule_exceptions(rules, name, work):
@@ -329,17 +379,17 @@ def kernel_finding(findings, record):
     fixable = [f for f in current if finding_class(f) in ("A", "B")]
     if newest != running:
         remaining = [f for f in after if finding_class(f) in ("A", "B")]
-        fix = f"reboot into {newest}"
+        fix = "host: reboot"
         if remaining:
-            fix += f", which still has {len(remaining):,} of class A or B"
+            fix += f"; the new kernel still has {len(remaining):,} of class A or B"
     else:
-        fix = "install a fixed kernel, then reboot"
+        fix = "host: install a fixed kernel, then reboot"
     return {
         "asset": "host", "package": "kernel", "version": running, "vulnerability": "kernel",
-        "display": f"{len(current):,} vulnerabilities ({severity_counts(current)})",
+        "display": severity_counts(current),
         "severity": "Critical" if any(f["severity"] == "Critical" for f in fixable) else "High",
         "kev": any(f["kev"] for f in current), "fixed": bool(fixable), "class": worst, "fix": fix,
-        "upgrade": f"reboot into {newest}" if newest != running else "a fixed kernel",
+        "where": "host", "upgrade": newest if newest != running else "a fixed kernel",
         "count": len(current), "known_exploited": sum(f["kev"] for f in current),
     }, newest
 
@@ -354,18 +404,23 @@ def pending_security_updates(text):
     return updates
 
 
-def fix_location(finding, ours, repository):
-    """Where the fix of an image finding has to come from."""
-    parsed = P["parse_purl"](purl_of(finding))
+def fix_location(finding, ours, repository, built_with):
+    """Where the fix of an image finding has to come from.
+
+    built_with holds the packages in the lockfiles of the commit the image was
+    built from. A package at a version they do not have came from the base image
+    or a build step: a copy vendored inside another package, a downloaded
+    binary. When the commit is unknown, only the default branch can tell, so a
+    fix that is merged but not deployed is not told from a missing one.
+    """
     if not ours:
-        return "third-party image: bump its pin"
-    if parsed and parsed[0] in LOCKFILE_TYPES:
-        if repository is None:
-            return "application dependency"
-        if P["vulnerability_key"](finding) in repository["keys"]:
-            return "not fixed on the default branch"
-        return "fixed on the default branch, not deployed"
-    return "base image: rebuild with --pull"
+        return THIRD_PARTY
+    if repository is None:
+        return NO_REPOSITORY
+    package = (purl_identity(purl_of(finding)), finding["version"])
+    if package not in (repository["packages"] if built_with is None else built_with):
+        return FROM_IMAGE
+    return NOT_FIXED if finding_key(finding) in repository["keys"] else FIXED_NOT_DEPLOYED
 
 
 def entry(host, asset, finding, owner, **extra):
@@ -431,6 +486,12 @@ def scan_host(host_id, runs, assets, repositories, rules, work):
         built_from = source if source in assets.get("repositories", {}) else project_repository if ours else ""
         repository = repositories.get(built_from) if ours else None
         revision = labels.get(REVISION_LABEL) or image.get("deploy_sha") or ""
+        built_with = repositories.packages_at(built_from, revision) if repository else None
+        if repository and built_with is None:
+            notes.append(f"The image of {asset} was built from {revision[:12]}, which {built_from} does not have:"
+                         " its dependencies are compared with the default branch only." if revision else
+                         f"The image of {asset} does not name its commit: its dependencies are compared with the"
+                         " default branch only.")
         owner = (assets.get("repositories", {}).get(project_repository, {}).get("owner")
                  or assets.get("repositories", {}).get(built_from, {}).get("owner") or host_owner)
         exceptions = list(global_rules)
@@ -454,7 +515,7 @@ def scan_host(host_id, runs, assets, repositories, rules, work):
         image_findings, _ = P["scan_findings"](grype(sbom, work))
         P["apply_exceptions"](image_findings, exceptions)
         for f in image_findings:
-            extra = {"where": fix_location(f, ours, repository), "image": description["image"],
+            extra = {"where": fix_location(f, ours, repository, built_with), "image": description["image"],
                      "revision": revision}
             if "exception" in f:
                 extra.update(status="excepted", exception=f"{f['exception'].get('source', '')}:"
@@ -469,8 +530,8 @@ def scan_host(host_id, runs, assets, repositories, rules, work):
 
 
 def state_key(finding):
-    return "|".join((finding["host"], finding["asset"], finding["package"], finding["version"],
-                     finding["vulnerability"]))
+    """Without the version: an upgrade that does not fix a vulnerability leaves it open since its first day."""
+    return "|".join((finding["host"], finding["asset"], finding["package"], finding["vulnerability"]))
 
 
 def update_state(previous, findings, scanned, silent, now):
@@ -517,6 +578,9 @@ def dependency_rows(findings):
             count, known = len(items), sum(f["kev"] for f in items)
             detail = ", ".join(sorted({f["vulnerability"] for f in items})[:3]) + (", …" if len(items) > 3 else "")
         where = items[0].get("fix") or items[0].get("where", "")
+        merged = sum(f.get("where") == FIXED_NOT_DEPLOYED for f in items)
+        if 0 < merged < len(items):
+            where = f"{NOT_FIXED} ({merged} of {len(items)} fixed there, not deployed)"
         since = min(f.get("first_seen", "") for f in items)[:10]
         rows.append((best, -known, asset, package, version, count, detail, upgrade, where, items[0]["owner"], since))
     rows.sort()

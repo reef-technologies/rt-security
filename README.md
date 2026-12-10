@@ -183,12 +183,15 @@ exceptions with the advisory check's own policy code, which it loads from `.gith
   C for any other with a fix and for a security update that `apt` has pending, D for the rest.
 - **Kernel:** one finding per host, from the modules package of the running kernel; Grype repeats every kernel
   vulnerability for each installed kernel package, so the others are left out of the scan.
-- **Where the fix is:** for a dependency from a lockfile, whether the repository's default branch still has the
-  vulnerability; for a package of the base image, a rebuild with `--pull`; for a third-party image, a new pin.
-  An image's `org.opencontainers.image.source` and `org.opencontainers.image.revision` labels, or `DEPLOY_SHA`,
-  name the repository and the commit it was built from.
-- **State:** a finding keeps the date it was first seen. It closes when a fresh record of its host no longer
-  has it, and freezes while its host is silent.
+- **Where the fix is:** an image's `org.opencontainers.image.source` and `org.opencontainers.image.revision`
+  labels, or `DEPLOY_SHA`, name the repository and the commit it was built from. A package that the lockfiles
+  of that commit have at the same version is a dependency, which the default branch has either fixed without
+  a deploy or not fixed yet. Anything else in an image of ours, a package of the base image, a copy vendored
+  inside another package or a downloaded binary, needs a rebuild with `--pull`, and a third-party image needs
+  a new pin. Without the commit only the default branch can tell, so a fix that is merged but not deployed is
+  not told from a missing one.
+- **State:** a finding keeps the date it was first seen, also through upgrades that do not fix it. It closes
+  when a fresh record of its host no longer has it, and freezes while its host is silent.
 
 It writes `current.json`, `state.json` and `summary.md`. The asset map, `assets.json`, names the owners and the
 repository of each Compose project.
