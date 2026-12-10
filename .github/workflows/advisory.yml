@@ -10,9 +10,12 @@
 # opened by Dependabot and from forks. A red check informs the author; it is
 # not meant to be a required check and it does not gate deploys.
 #
+# Exceptions are OpenVEX statements in the caller's .vex/ directory, with an
+# expires date of our own; README.md describes them.
+#
 # The policy step is embedded below rather than kept in a separate file: a
 # called workflow cannot reliably check out its own repository at the version
-# the caller referenced. tests/test_policy.py extracts and tests it.
+# the caller referenced. The tests in tests/ extract the steps and run them.
 name: Security advisory
 
 on:
@@ -73,6 +76,9 @@ jobs:
             --exclude '**/node_modules/**' \
             --exclude '**/.venv/**' \
             --output "syft-json=$out/sbom.json"
+          # Grype runs outside the repository so that a .grype.yaml there cannot
+          # change the scan. Exceptions come from .vex/ and the policy applies them.
+          cd "$RUNNER_TEMP"
           grype "sbom:$out/sbom.json" --output json --file "$out/grype.json"
 
       - name: Scan new commits for secrets
@@ -115,23 +121,40 @@ jobs:
       - name: Apply the policy
         if: ${{ !cancelled() }}
         run: |
-          python3 - "$RUNNER_TEMP/advisory" <<'POLICY'
+          python3 - "$RUNNER_TEMP/advisory" . <<'POLICY'
           """Turn the check red for a known exploited vulnerability, a critical or
-          high vulnerability that has a fix, or a possible secret in new commits."""
+          high vulnerability that has a fix, or a possible secret in new commits.
+
+          Exceptions are OpenVEX statements in .vex/ that carry an expires date,
+          a field of our own that OpenVEX does not define.
+          """
           import json
           import os
           import re
           import sys
+          from datetime import date, datetime, timedelta, timezone
           from pathlib import Path
+          from urllib.parse import unquote
 
           out = Path(sys.argv[1])
+          root = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(".")
           FAILING_SEVERITIES = {"Critical", "High"}
           SEVERITIES = ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
           RANK = {severity: index for index, severity in enumerate(SEVERITIES)}
           LOWEST = len(RANK)
-          # GitHub shows at most 10 error annotations per step and drops the rest.
+          # GitHub shows at most 10 error and 10 warning annotations per step and drops the rest.
           MAX_ANNOTATIONS = 10
           SECRET_PRIORITY = (-1, -1)
+          BROKEN_FILE_PRIORITY = (-1, 0)
+          VEX_DIR = ".vex"
+          VEX_CONTEXT = "https://openvex.dev/ns"
+          MAX_EXCEPTION_DAYS = 90
+          STATUSES = {"not_affected", "affected", "fixed", "under_investigation"}
+          JUSTIFICATIONS = {
+              "component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
+              "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist",
+          }
+          TODAY = datetime.now(timezone.utc).date()
 
 
           def load(name):
@@ -146,11 +169,11 @@ jobs:
               return text.replace(":", "%3A").replace(",", "%2C") if prop else text
 
 
-          def annotation(path, title, message, line=None):
+          def annotation(path, title, message, line=None, level="error"):
               props = f"file={escape(path, prop=True)}"
               if line:
                   props += f",line={int(line)}"
-              return f"::error {props},title={escape(title, prop=True)}::{escape(message)}"
+              return f"::{level} {props},title={escape(title, prop=True)}::{escape(message)}"
 
 
           def cell(text):
@@ -204,7 +227,7 @@ jobs:
                   finding = findings.setdefault(key, {
                       "key": key, "package": pkg["name"], "version": pkg.get("version", ""), "ids": set(),
                       "links": {}, "severity": severity, "kev": False, "fixed": False, "fixed_in": set(),
-                      "paths": set(),
+                      "paths": set(), "purls": set(),
                   })
                   finding["ids"] |= match_ids(match)
                   if vuln.get("dataSource"):
@@ -215,6 +238,8 @@ jobs:
                   finding["fixed"] |= fix.get("state") == "fixed"
                   finding["fixed_in"] |= set(fix.get("versions") or [])
                   finding["paths"] |= {loc["path"].lstrip("/") for loc in pkg.get("locations", [])}
+                  if pkg.get("purl"):
+                      finding["purls"].add(pkg["purl"])
               return list(findings.values())
 
 
@@ -252,8 +277,211 @@ jobs:
               return (max(targets, key=version_key) if targets else ""), unfixed
 
 
+          def text_field(mapping, key):
+              value = mapping.get(key)
+              return value.strip() if isinstance(value, str) else ""
+
+
+          def parse_purl(text):
+              """Type, namespace, name, version and qualifiers of a package URL, or None."""
+              if not isinstance(text, str) or not text.startswith("pkg:"):
+                  return None
+              rest, _, query = text[4:].split("#", 1)[0].strip("/").partition("?")
+              kind, _, rest = rest.partition("/")
+              head, at, tail = rest.rpartition("@")
+              rest, version = (head, tail) if at and head and "/" not in tail else (rest, "")
+              namespace, _, name = rest.rpartition("/")
+              if not kind or not name:
+                  return None
+              kind, name = kind.lower(), unquote(name)
+              if kind == "pypi":
+                  name = re.sub(r"[-_.]+", "-", name).lower()
+              qualifiers = {}
+              for pair in filter(None, query.split("&")):
+                  key, _, value = pair.partition("=")
+                  qualifiers[key.lower()] = unquote(value)
+              return kind, unquote(namespace), name, unquote(version), qualifiers
+
+
+          def purl_covers(wanted, actual):
+              """Whether a statement's package URL covers a package, as go-vex decides.
+
+              Without a version it covers every version; its qualifiers must all match.
+              """
+              wanted, actual = parse_purl(wanted), parse_purl(actual)
+              if not wanted or not actual or wanted[:3] != actual[:3]:
+                  return False
+              if wanted[3] and wanted[3] != actual[3]:
+                  return False
+              return all(actual[4].get(key) == value for key, value in wanted[4].items())
+
+
+          def describe_purl(text):
+              _, namespace, name, version, _ = parse_purl(text)
+              full = f"{namespace}/{name}" if namespace else name
+              return f"{full} {version}" if version else f"{full} (any version)"
+
+
+          def parse_date(value):
+              """The UTC date of an RFC 3339 timestamp, or None."""
+              match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.\d+)?([Zz]|[+-]\d{2}:\d{2})",
+                                   value.strip() if isinstance(value, str) else "")
+              if not match:
+                  return None
+              zone = "+00:00" if match.group(3).upper() == "Z" else match.group(3)
+              try:
+                  return datetime.fromisoformat(f"{match.group(1)}T{match.group(2)}{zone}").astimezone(timezone.utc).date()
+              except ValueError:
+                  return None
+
+
+          def product_purls(statement):
+              """Package URLs a statement covers: each product's, or its subcomponents' when it lists any."""
+              purls = []
+              products = statement.get("products")
+              for product in products if isinstance(products, list) else []:
+                  if not isinstance(product, dict):
+                      continue
+                  components = product.get("subcomponents") or [product]
+                  for component in components if isinstance(components, list) else []:
+                      if not isinstance(component, dict):
+                          continue
+                      identifiers = component.get("identifiers")
+                      identifiers = identifiers if isinstance(identifiers, dict) else {}
+                      for candidate in (component.get("@id"), identifiers.get("purl")):
+                          if parse_purl(candidate):
+                              purls.append(candidate)
+                              break
+              return purls
+
+
+          def statement_ids(statement):
+              vulnerability = statement.get("vulnerability")
+              if isinstance(vulnerability, str):
+                  return {vulnerability} if vulnerability else set()
+              if not isinstance(vulnerability, dict):
+                  return set()
+              aliases = vulnerability.get("aliases")
+              names = [vulnerability.get("name")] + (aliases if isinstance(aliases, list) else [])
+              return {name for name in names if isinstance(name, str) and name}
+
+
+          def statement_reason(statement, status):
+              """The statement's reason, or a problem when the reason its status needs is missing."""
+              if status == "not_affected":
+                  justification, impact = text_field(statement, "justification"), text_field(statement, "impact_statement")
+                  if justification and justification not in JUSTIFICATIONS:
+                      return "", f"unknown justification {justification}"
+                  reason = ": ".join(part for part in (justification, impact) if part)
+                  return reason, None if reason else "a not_affected statement needs a justification or an impact_statement"
+              if status == "affected":
+                  reason = text_field(statement, "action_statement")
+                  return reason, None if reason else "an affected statement needs an action_statement"
+              reason = text_field(statement, "status_notes")
+              return reason, None if reason else "a fixed statement needs status_notes that say where the fix is"
+
+
+          def expiry_problem(expires, written):
+              if written is None:
+                  return "the statement has no valid timestamp"
+              if written > TODAY + timedelta(days=1):
+                  return f"its timestamp, {written}, is in the future"
+              if not isinstance(expires, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expires):
+                  return "expires is missing or not a date in YYYY-MM-DD format"
+              try:
+                  until = date.fromisoformat(expires)
+              except ValueError:
+                  return f"expires {expires} is not a valid date"
+              if until > written + timedelta(days=MAX_EXCEPTION_DAYS):
+                  return f"expires is more than {MAX_EXCEPTION_DAYS} days after the statement's timestamp, {written}"
+              if until < TODAY:
+                  return f"expired on {expires}"
+              return None
+
+
+          def read_statement(statement, document, path):
+              vulnerability = statement.get("vulnerability")
+              name = vulnerability.get("name") if isinstance(vulnerability, dict) else vulnerability
+              status = statement.get("status")
+              written = next(filter(None, (parse_date(source.get(key)) for source in (statement, document)
+                                           for key in ("last_updated", "timestamp"))), None)
+              record = {
+                  "file": path, "name": name if isinstance(name, str) and name else "(no name)",
+                  "ids": statement_ids(statement), "purls": product_purls(statement), "status": status,
+                  "reason": "", "expires": statement.get("expires"), "written": written,
+                  "problem": None, "warn": True, "matched": 0, "hidden": 0,
+              }
+              if not record["ids"]:
+                  record["problem"] = "the statement names no vulnerability"
+              elif not record["purls"]:
+                  record["problem"] = "its products must be package URLs (pkg:...)"
+              elif status not in STATUSES:
+                  record["problem"] = f"unknown status {status}"
+              elif status == "under_investigation":
+                  record["problem"], record["warn"] = "under investigation, which hides nothing", False
+              else:
+                  record["reason"], record["problem"] = statement_reason(statement, status)
+                  record["problem"] = record["problem"] or expiry_problem(record["expires"], written)
+              return record
+
+
+          def read_exceptions():
+              """Statements from every OpenVEX document in .vex/, and the files that could not be read."""
+              statements, broken = [], []
+              for file in sorted((root / VEX_DIR).glob("**/*.json")):
+                  path = file.relative_to(root).as_posix()
+                  try:
+                      document = json.loads(file.read_text(encoding="utf-8"))
+                  except (OSError, ValueError) as error:
+                      broken.append((path, f"not valid JSON: {error}"))
+                      continue
+                  if not isinstance(document, dict) or not str(document.get("@context", "")).startswith(VEX_CONTEXT):
+                      broken.append((path, f"not an OpenVEX document; its @context must start with {VEX_CONTEXT}"))
+                      continue
+                  missing = [key for key in ("@id", "author", "timestamp", "version", "statements") if key not in document]
+                  if missing:
+                      broken.append((path, "the OpenVEX document has no " + ", ".join(missing)))
+                      continue
+                  if not isinstance(document["statements"], list):
+                      broken.append((path, "statements must be a list"))
+                      continue
+                  for statement in document["statements"]:
+                      if isinstance(statement, dict):
+                          statements.append(read_statement(statement, document, path))
+                      else:
+                          record = read_statement({}, document, path)
+                          record["problem"] = "the statement is not a JSON object"
+                          statements.append(record)
+              return statements, broken
+
+
+          def covers(exception, finding):
+              return bool(exception["ids"] & finding["ids"]) and any(
+                  purl_covers(wanted, actual) for wanted in exception["purls"] for actual in finding["purls"])
+
+
+          def exception_result(exception):
+              if exception["problem"]:
+                  return "Not applied: " + exception["problem"]
+              if exception["hidden"]:
+                  return "Hides " + plural(exception["hidden"], "vulnerability", "vulnerabilities")
+              if exception["matched"]:
+                  return "Superseded by a newer statement"
+              return "No match in this scan"
+
+
+          def exception_order(exception):
+              if exception["problem"]:
+                  group = 0 if exception["warn"] else 3
+              else:
+                  group = 1 if exception["hidden"] else 2
+              return group, exception["file"], exception["name"]
+
+
           problems = []
           notes = []
+          warnings = []
+          head_notes = []
           body = ["### Dependencies", ""]
 
           sbom, grype = load("sbom.json"), load("grype.json")
@@ -269,9 +497,19 @@ jobs:
               else:
                   body.append("No lockfile or dependency manifest was found.")
 
-              # An ignore rule names one identifier; drop the duplicate under the other one too.
+              # A built-in ignore rule names one identifier; drop the duplicate under the other one too.
               ignored = {match_key(m) for m in grype.get("ignoredMatches") or []}
               findings = [f for f in merge_matches(grype.get("matches", [])) if f["key"] not in ignored]
+              exceptions, broken = read_exceptions()
+              for finding in findings:
+                  covering = [e for e in exceptions if not e["problem"] and covers(e, finding)]
+                  for exception in covering:
+                      exception["matched"] += 1
+                  if covering:
+                      newest = max(covering, key=lambda e: e["written"])
+                      newest["hidden"] += 1
+                      finding["exception"] = newest
+              findings = [f for f in findings if "exception" not in f]
               failing = [f for f in findings if is_failing(f)]
               dependencies = {}
               for f in failing:
@@ -308,10 +546,12 @@ jobs:
                                         annotation(path, f"{package} {version}", message + " See the job summary.")))
                       for f in items:
                           details.append(row([package, version, display_id(f), f["severity"], "yes" if f["kev"] else "no",
-                                              ", ".join(sorted(f["fixed_in"], key=version_key)) or "no fix yet"]))
+                                              ", ".join(sorted(f["fixed_in"], key=version_key)) or "no fix yet",
+                                              ", ".join(f"`{p}`" for p in sorted(f["purls"]))]))
                   body += ["", "<details><summary>All " + plural(len(failing), "vulnerability", "vulnerabilities")
-                           + "</summary>", "", "| Package | Version | Vulnerability | Severity | Known exploited | Fixed in |",
-                           "|---|---|---|---|---|---|"] + details + ["", "</details>"]
+                           + "</summary>", "",
+                           "| Package | Version | Vulnerability | Severity | Known exploited | Fixed in | Package URL |",
+                           "|---|---|---|---|---|---|---|"] + details + ["", "</details>"]
 
               counts = {}
               for f in findings:
@@ -327,9 +567,46 @@ jobs:
                               part += f" ({with_fix} with a fix)"
                           parts.append(part)
                   body += ["", "Other findings, which do not turn the check red: " + ", ".join(parts) + "."]
+
+              if exceptions or broken:
+                  hidden = sum(e["hidden"] for e in exceptions)
+                  not_applied = [e for e in exceptions if e["problem"] and e["warn"]]
+                  if hidden:
+                      head_notes.append(f"Exceptions in `.vex/` hide {plural(hidden, 'vulnerability', 'vulnerabilities')}.")
+                  if not_applied:
+                      head_notes.append(plural(len(not_applied), "exception in `.vex/` is", "exceptions in `.vex/` are")
+                                        + " not applied; the Exceptions section says why.")
+                  body += ["", "#### Exceptions", "",
+                           plural(len(exceptions), "statement", "statements") + " in `.vex/`. A statement applies until"
+                           f" its `expires` date, which is at most {MAX_EXCEPTION_DAYS} days after its timestamp."]
+                  if exceptions:
+                      body += ["", "| Vulnerability | Package | Status | Reason | Expires | Result | File |",
+                               "|---|---|---|---|---|---|---|"]
+                      for e in sorted(exceptions, key=exception_order):
+                          body.append(row([e["name"], ", ".join(describe_purl(p) for p in e["purls"]) or "-",
+                                           e["status"] or "-", e["reason"] or "-", e["expires"] or "-",
+                                           exception_result(e), f"`{e['file']}`"]))
+                          if e["problem"] and e["warn"]:
+                              warnings.append(annotation(e["file"], "Exception not applied",
+                                                         f"{e['name']}: {e['problem']}. See the job summary.",
+                                                         level="warning"))
+                  if broken:
+                      problems.append(plural(len(broken), "exception file", "exception files") + " could not be read")
+                      body += ["", "Files that could not be read, so none of their statements apply:", ""]
+                      for path, reason in broken:
+                          body.append(f"- `{path}`: {reason}")
+                          notes.append((BROKEN_FILE_PRIORITY,
+                                        annotation(path, "Exception file not read", reason + ". See the job summary.")))
               if ignored:
                   body += ["", plural(len(ignored), "vulnerability is", "vulnerabilities are")
-                           + " ignored by the Grype configuration (`.grype.yaml`)."]
+                           + " ignored by Grype's built-in rules."]
+              if (root / ".grype.yaml").exists():
+                  body += ["", "This check does not read `.grype.yaml`. Exceptions belong in `.vex/`; "
+                           "the README of reef-technologies/rt-security describes them."]
+                  warnings.append(annotation(".grype.yaml", "File not used",
+                                             "This check does not read .grype.yaml. Exceptions belong in .vex/; "
+                                             "the README of reef-technologies/rt-security describes them.",
+                                             level="warning"))
               built = (((grype.get("descriptor") or {}).get("db") or {}).get("status") or {}).get("built")
               if built:
                   body += ["", f"Vulnerability database built {built}."]
@@ -361,8 +638,16 @@ jobs:
               print(line)
           if len(notes) > MAX_ANNOTATIONS:
               extra = len(notes) - MAX_ANNOTATIONS
-              print("::warning title=More findings::" + plural(extra, "more annotation was", "more annotations were")
-                    + " left out. The job summary lists every finding.")
+              warnings.insert(0, "::warning title=More findings::" + plural(extra, "more annotation was",
+                                                                            "more annotations were")
+                              + " left out. The job summary lists every finding.")
+          if len(warnings) > MAX_ANNOTATIONS:
+              extra = len(warnings) - MAX_ANNOTATIONS + 1
+              warnings = warnings[:MAX_ANNOTATIONS - 1] + [
+                  "::warning title=More warnings::" + plural(extra, "more warning was", "more warnings were")
+                  + " left out. The job summary lists every exception."]
+          for line in warnings:
+              print(line)
 
           if problems:
               head = ["## Security advisory: needs attention", ""] + [f"- {p}" for p in problems]
@@ -371,6 +656,8 @@ jobs:
           head += ["", "This check is advisory. It turns red for a vulnerability in CISA's Known Exploited "
                    "Vulnerabilities catalogue, a critical or high vulnerability that has a fix, or a possible "
                    "secret in the new commits.", ""]
+          if head_notes:
+              head += [" ".join(head_notes), ""]
           text = "\n".join(head + body) + "\n"
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
