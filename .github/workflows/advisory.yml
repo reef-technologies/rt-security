@@ -92,9 +92,9 @@ jobs:
           scan . ""
           # On a pull request the base commit is scanned too, so that the policy can
           # tell what the pull request adds from what the base branch already has.
-          case "$EVENT_NAME" in
+          case "${EVENT_NAME:-}" in
             pull_request | pull_request_target)
-              if [ -n "$PR_BASE" ] && git worktree add --detach "$base" "$PR_BASE" > /dev/null 2>&1; then
+              if [ -n "${PR_BASE:-}" ] && git worktree add --detach "$base" "$PR_BASE" > /dev/null 2>&1; then
                 if ! scan "$base" base-; then
                   rm -f "$out/base-sbom.json" "$out/base-grype.json"
                   echo "::warning title=Base commit not scanned::Every vulnerability counts; see the log of this step."
