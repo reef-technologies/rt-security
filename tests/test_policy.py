@@ -89,30 +89,40 @@ def document(*statements):
 
 
 class PolicyTestCase(unittest.TestCase):
-    def run_policy(self, grype=None, sbom=SBOM, leaks=(), vex=None, grype_yaml=False):
-        """Run the policy; vex maps file names under .vex/ to documents or raw text."""
+    def run_policy(self, grype=None, sbom=SBOM, leaks=(), vex=None, grype_yaml=False,
+                   event=None, base_grype=None, base_vex=None):
+        """Run the policy; vex and base_vex map file names under .vex/ to documents or raw text.
+
+        base_grype and base_vex stand for the scan of a pull request's base commit.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "advisory"
             out.mkdir()
-            for name, data in (("sbom.json", sbom), ("grype.json", grype), ("gitleaks.json", leaks)):
+            for name, data in (("sbom.json", sbom), ("grype.json", grype), ("gitleaks.json", leaks),
+                               ("base-grype.json", base_grype)):
                 if data is not None:
                     (out / name).write_text(json.dumps(list(data) if name == "gitleaks.json" else data))
             (out / "gitleaks-scope.txt").write_text("commits aaaaaaaaaaaa..bbbbbbbbbbbb")
-            root = Path(tmp) / "repo"
-            (root / ".vex").mkdir(parents=True)
-            for name, content in (vex or {}).items():
-                path = root / ".vex" / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content if isinstance(content, str) else json.dumps(content))
+            root, base = Path(tmp) / "repo", Path(tmp) / "base"
+            for directory, files in ((root, vex), (base, base_vex)):
+                (directory / ".vex").mkdir(parents=True)
+                for name, content in (files or {}).items():
+                    path = directory / ".vex" / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content if isinstance(content, str) else json.dumps(content))
             if grype_yaml:
                 (root / ".grype.yaml").write_text("ignore: []\n")
             summary = Path(tmp) / "summary.md"
+            env = {key: value for key, value in os.environ.items() if key != "EVENT_NAME"}
+            env["GITHUB_STEP_SUMMARY"] = str(summary)
+            if event:
+                env["EVENT_NAME"] = event
             result = subprocess.run(
-                [sys.executable, "-", str(out), str(root)],
+                [sys.executable, "-", str(out), str(root), str(base)],
                 input=POLICY,
                 text=True,
                 capture_output=True,
-                env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)},
+                env=env,
                 check=False,
             )
             self.assertEqual(result.stderr, "")
@@ -472,6 +482,103 @@ class ExceptionTest(PolicyTestCase):
         warnings = [line for line in stdout.splitlines() if line.startswith("::warning")]
         self.assertEqual(len(warnings), 10)
         self.assertIn("::warning title=More warnings::3 more warnings were left out.", stdout)
+
+
+class PullRequestTest(PolicyTestCase):
+    """On a pull request only vulnerabilities that the pull request adds turn the check red."""
+
+    def test_vulnerability_on_the_base_branch_is_a_warning(self):
+        grype = {"matches": [match()]}
+        code, stdout, summary = self.run_policy(grype, event="pull_request", base_grype=grype)
+        self.assertEqual(code, 0)
+        self.assertIn("## Security advisory: nothing new to fix", summary)
+        self.assertIn("1 vulnerability in 1 dependency is already on the base branch and does not turn this"
+                      " pull request red.", summary)
+        self.assertIn("#### Already on the base branch", summary)
+        self.assertIn("| example | 1.0.0 | 0 | 1 | 0 | 2.0.0 | `uv.lock` |", summary)
+        self.assertIn("<details><summary>All 1 vulnerability already on the base branch</summary>", summary)
+        self.assertIn("::warning file=uv.lock,title=example 1.0.0::1 vulnerability (1 high). Upgrade to at least"
+                      " 2.0.0. The base branch already has it, so it does not turn this pull request red.", stdout)
+        self.assertNotIn("::error", stdout)
+        self.assertIn("Result: nothing new to fix", stdout)
+
+    def test_added_vulnerability_turns_red(self):
+        old = match()
+        new = match(name="other", vuln_id="GHSA-2", cve="CVE-2026-0002", severity="Critical")
+        code, stdout, summary = self.run_policy({"matches": [old, new]}, event="pull_request",
+                                                base_grype={"matches": [old]})
+        self.assertEqual(code, 1)
+        self.assertIn("- 1 vulnerability in 1 dependency added by this pull request", summary)
+        self.assertLess(summary.index("#### Added by this pull request"),
+                        summary.index("#### Already on the base branch"))
+        self.assertIn("| other | 1.0.0 | 1 | 0 | 0 | 2.0.0 | `uv.lock` |", summary)
+        self.assertEqual(stdout.count("::error"), 1)
+        self.assertIn("::error file=uv.lock,title=other 1.0.0::", stdout)
+        self.assertIn("::warning file=uv.lock,title=example 1.0.0::", stdout)
+
+    def test_another_version_with_the_same_vulnerability_adds_nothing(self):
+        code, _, summary = self.run_policy({"matches": [match(version="1.5.0")]}, event="pull_request",
+                                           base_grype={"matches": [match()]})
+        self.assertEqual(code, 0)
+        self.assertIn("| example | 1.5.0 | 0 | 1 | 0 | 2.0.0 |", summary)
+
+    def test_removing_an_exception_adds_the_vulnerability(self):
+        grype = {"matches": [match()]}
+        code, _, summary = self.run_policy(grype, event="pull_request", base_grype=grype,
+                                           base_vex={"example.json": document(statement())})
+        self.assertEqual(code, 1)
+        self.assertIn("- 1 vulnerability in 1 dependency added by this pull request", summary)
+
+    def test_exception_that_expired_on_both_sides_adds_nothing(self):
+        grype = {"matches": [match()]}
+        expired = {"example.json": document(statement(timestamp=-30, expires=-1))}
+        code, _, summary = self.run_policy(grype, vex=expired, event="pull_request", base_grype=grype,
+                                           base_vex=expired)
+        self.assertEqual(code, 0)
+        self.assertIn(f"| Not applied: expired on {day(-1)} |", summary)
+        self.assertIn("#### Already on the base branch", summary)
+
+    def test_without_a_base_scan_every_vulnerability_counts(self):
+        code, _, summary = self.run_policy({"matches": [match()]}, event="pull_request")
+        self.assertEqual(code, 1)
+        self.assertIn("The base commit could not be scanned, so every vulnerability counts.", summary)
+        self.assertIn("- 1 vulnerability in 1 dependency\n", summary)
+        self.assertNotIn("####", summary)
+
+    def test_push_counts_every_vulnerability(self):
+        grype = {"matches": [match()]}
+        code, _, summary = self.run_policy(grype, event="push", base_grype=grype)
+        self.assertEqual(code, 1)
+        self.assertIn("- 1 vulnerability in 1 dependency\n", summary)
+        self.assertNotIn("base branch", summary)
+
+    def test_secrets_still_turn_a_pull_request_red(self):
+        grype = {"matches": [match()]}
+        code, _, summary = self.run_policy(grype, leaks=[leak()], event="pull_request", base_grype=grype)
+        self.assertEqual(code, 1)
+        self.assertIn("- 1 possible secret in new commits", summary)
+        self.assertNotIn("nothing new to fix", summary)
+
+    def test_warnings_for_the_base_branch_come_last_and_are_capped(self):
+        grype = {"matches": [match(name=f"package{i:02}", vuln_id=f"GHSA-{i}", cve=f"CVE-2026-{i:04}")
+                             for i in range(12)]}
+        vex = {"example.json": document(statement(vulnerability="CVE-2026-9999", expires=None))}
+        code, stdout, _ = self.run_policy(grype, vex=vex, event="pull_request", base_grype=grype)
+        self.assertEqual(code, 0)
+        warnings = [line for line in stdout.splitlines() if line.startswith("::warning")]
+        self.assertEqual(len(warnings), 10)
+        self.assertIn("title=Exception not applied", warnings[0])
+        self.assertIn("::warning title=More warnings::4 more warnings were left out. The job summary lists them all.",
+                      stdout)
+
+
+class ImportTest(unittest.TestCase):
+    def test_functions_load_without_running_main(self):
+        namespace = {"__name__": "advisory_policy"}
+        exec(compile(POLICY, "advisory_policy", "exec"), namespace)
+        for name in ("scan_findings", "read_exceptions", "apply_exceptions", "failing_keys", "is_failing",
+                     "vulnerability_key", "upgrade_target"):
+            self.assertTrue(callable(namespace[name]), name)
 
 
 if __name__ == "__main__":

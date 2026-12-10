@@ -17,6 +17,12 @@ A reusable workflow for pull requests and pushes to the default branch:
    - a critical or high severity vulnerability that has a fix;
    - a possible secret in the new commits.
 
+On a pull request a vulnerability turns the check red only if the pull request adds it.
+The check also scans the pull request's base commit, applying that commit's own `.vex/`,
+and lists the vulnerabilities it finds there as warnings: the pull request did not add them.
+Moving a package to another version that has the same vulnerability does not add it either.
+A push to the default branch counts every vulnerability, so the branch shows the state of the project.
+
 The check is advisory: it is not meant to be a required check and it does not gate deploys.
 It needs no secrets and uploads nothing, so it also runs on pull requests opened by Dependabot and from forks.
 The job summary lists each dependency that turned the check red, with the lowest version that fixes all its
@@ -52,6 +58,7 @@ add `reef-technologies/rt-security/.github/workflows/advisory.yml@*` to the allo
 
 - **Vulnerable dependency:** upgrade to the version under "Upgrade to at least".
   Dependabot security updates often have a pull request ready.
+  On a pull request, it is a vulnerability the pull request adds, for example with a new dependency.
 - **Possible secret:** if it is real, treat it as leaked. Rotate it first, then remove it from the code.
   Deleting the commit is not enough; it stays reachable on GitHub.
 - **False positive or accepted risk in a dependency:** add an exception to `.vex/`, as described below.
@@ -132,6 +139,9 @@ Callers reference the `v1` tag.
 It is moved to a new release only after that release has passed on a test repository.
 A caller that wants to review every change can reference a commit instead.
 
+- `v1.1.0`: on a pull request, only vulnerabilities that the pull request adds turn the check red.
+- `v1.0.0`: first release.
+
 Syft, Grype and gitleaks are installed at fixed versions, and their archives are verified against checksums
 recorded in the workflow. The vulnerability database is downloaded fresh on every run.
 
@@ -142,7 +152,8 @@ The tests extract the steps of the workflow and run them.
 - `python3 tests/test_policy.py` tests the policy step, exceptions included, on synthetic scan results.
 - `python3 tests/test_secret_scan.py` runs the secret scan step on throwaway repositories. It needs `gitleaks` on `PATH`.
 - `python3 tests/test_dependency_scan.py` runs the dependency scan and the policy on a repository that pins
-  a vulnerable PyYAML. It needs `syft` and `grype` on `PATH` and downloads the vulnerability database
+  a vulnerable PyYAML, and on pull requests that add PyYAML or leave it as it was.
+  It needs `syft` and `grype` on `PATH` and downloads the vulnerability database
   unless `GRYPE_DB_CACHE_DIR` points at one.
 - The Self-test workflow runs all three with the scanners at the pinned versions, and the advisory check
   on this repository.

@@ -5,6 +5,8 @@ throwaway repository whose requirements.txt pins PyYAML 5.3. That version has
 two critical vulnerabilities with a fix: CVE-2020-1747 (GHSA-6757-jp84-gxfx)
 and CVE-2020-14343 (GHSA-8q59-q68h-6hv4). The repository also has a
 .grype.yaml that would ignore PyYAML, to show that the scan does not read it.
+PullRequestScanTest commits PyYAML to the base or to the head of a pull
+request in a throwaway git repository and checks which one turns red.
 
 Syft and Grype must be on PATH, at the versions pinned in the workflow;
 without them the tests are skipped. The Self-test workflow installs both.
@@ -129,6 +131,56 @@ class DependencyScanTest(unittest.TestCase):
         self.assertIn("- 1 vulnerability in 1 dependency", summary)
         self.assertIn(f"Not applied: expired on {day(-1)}", summary)
         self.assertIn("::warning file=.vex/pyyaml.json,title=Exception not applied::CVE-2020-1747: expired on", stdout)
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                          cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@unittest.skipUnless(shutil.which("syft") and shutil.which("grype"), "Syft and Grype are not installed")
+class PullRequestScanTest(unittest.TestCase):
+    """On a pull request the scan step also scans the base commit."""
+
+    def run_pull_request(self, base_requirements, head_requirements):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo, runner = Path(tmp.name) / "repo", Path(tmp.name) / "runner"
+        repo.mkdir()
+        runner.mkdir()
+        git(repo, "init", "-q")
+        (repo / "requirements.txt").write_text(base_requirements)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "Base")
+        base = git(repo, "rev-parse", "HEAD")
+        (repo / "requirements.txt").write_text(head_requirements)
+        git(repo, "commit", "-q", "-am", "Head")
+        env = {**os.environ, "RUNNER_TEMP": str(runner), "EVENT_NAME": "pull_request", "PR_BASE": base,
+               "SYFT_CHECK_FOR_APP_UPDATE": "false", "GRYPE_CHECK_FOR_APP_UPDATE": "false"}
+        env.setdefault("GRYPE_DB_CACHE_DIR", str(runner / "grype-db"))
+        scan = subprocess.run(["bash", "-c", SCAN], cwd=repo, env=env, capture_output=True, text=True)
+        self.assertEqual(scan.returncode, 0, scan.stdout + scan.stderr)
+        self.assertNotIn("::warning", scan.stdout)
+        out = runner / "advisory"
+        (out / "gitleaks.json").write_text("[]")
+        (out / "gitleaks-scope.txt").write_text("commits aaaaaaaaaaaa..bbbbbbbbbbbb")
+        summary = runner / "summary.md"
+        result = subprocess.run(["bash", "-c", POLICY], cwd=repo, capture_output=True, text=True,
+                                env={**env, "GITHUB_STEP_SUMMARY": str(summary)})
+        self.assertEqual(result.stderr, "")
+        return result.returncode, result.stdout, summary.read_text()
+
+    def test_vulnerability_already_on_the_base_branch_is_a_warning(self):
+        code, stdout, summary = self.run_pull_request("pyyaml==5.3\n", "pyyaml==5.3\nsix==1.16.0\n")
+        self.assertEqual(code, 0, summary)
+        self.assertIn("## Security advisory: nothing new to fix", summary)
+        self.assertIn("::warning file=requirements.txt,title=pyyaml 5.3::", stdout)
+
+    def test_vulnerability_added_by_the_pull_request_turns_red(self):
+        code, stdout, summary = self.run_pull_request("six==1.16.0\n", "six==1.16.0\npyyaml==5.3\n")
+        self.assertEqual(code, 1, summary)
+        self.assertIn("- 2 vulnerabilities in 1 dependency added by this pull request", summary)
+        self.assertIn("::error file=requirements.txt,title=pyyaml 5.3::", stdout)
 
 
 if __name__ == "__main__":
