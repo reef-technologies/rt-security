@@ -159,6 +159,31 @@ done > "$OUT/images.jsonl"
 # --- SBOMs ------------------------------------------------------------------------
 printf 'what\tseconds\texit\tbytes\tmax_rss_mb\n' > "$OUT/timings.tsv"
 
+# drop_file_lists <SBOM>
+# Syft lists every file a package owns, with its digest, in the package's metadata: on a host
+# that is over 90 % of the SBOM. Grype matches packages by name and version, and finds the same
+# vulnerabilities without the lists, so they are dropped before the upload. On failure the SBOM
+# stays as Syft wrote it.
+drop_file_lists() {
+  if python3 - "$1" "$1.tmp" << 'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    sbom = json.load(f)
+for artifact in sbom.get("artifacts", []):
+    if isinstance(artifact.get("metadata"), dict):
+        artifact["metadata"].pop("files", None)
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(sbom, f, ensure_ascii=False, separators=(",", ":"))
+PYTHON
+  then
+    mv "$1.tmp" "$1"
+  else
+    rm -f "$1.tmp"
+  fi
+}
+
 # run_syft <label> <output file> <source>
 # When Syft runs out of memory, the kernel kills it, not this script, and the run goes on.
 # Its peak resident memory is recorded to size the container's memory limit.
@@ -168,6 +193,9 @@ run_syft() {
   /usr/bin/time -f %M -o "$outfile.rss" syft scan "$source" -o syft-json -q > "$outfile" 2> "$outfile.err" || rc=$?
   rss_kb=$(tail -n 1 "$outfile.rss" 2> /dev/null || true)
   rm -f "$outfile.rss"
+  if [ "$rc" = 0 ]; then
+    drop_file_lists "$outfile"
+  fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$(elapsed "$t0" "$(now)")" "$rc" "$(stat -c %s "$outfile")" \
     "$([[ "$rss_kb" =~ ^[0-9]+$ ]] && echo $((rss_kb / 1024)))" >> "$OUT/timings.tsv"
   [ -s "$outfile.err" ] || rm -f "$outfile.err"

@@ -9,6 +9,10 @@ host and uploads it to the SBOM store:
 - an SBOM of the host's package database;
 - an SBOM of every running image that it has not uploaded in the last 7 days.
 
+The SBOMs are Syft's JSON without the lists of files each package owns. On a host those lists
+are over 90 % of the SBOM, and Grype finds the same vulnerabilities without them. A day's
+upload from a host is then a few hundred KB, more when it carries image SBOMs.
+
 It holds no policy, no vulnerability database and no secrets of its own. The central scan,
 in the private `rt-security-state`, matches the SBOMs against the vulnerability database.
 This directory is public because every host pulls the image from here.

@@ -58,6 +58,10 @@ jobs:
             # The collector itself runs, so its image has an SBOM.
             grep -q rt-security-collector containers.jsonl
             test -n "$(ls images/)"
+            # The SBOMs carry no lists of package files.
+            for sbom in host-packages.syft.json images/*.syft.json; do
+              python3 -c "import json, sys; assert not any(\"files\" in (a.get(\"metadata\") or {}) for a in json.load(open(sys.argv[1]))[\"artifacts\"]), sys.argv[1]" "$sbom"
+            done
           '
 
   publish:
