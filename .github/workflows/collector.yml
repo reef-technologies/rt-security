@@ -1,0 +1,90 @@
+name: Collector
+
+# Tests the host collector on pull requests that change it, and publishes its image
+# to ghcr.io/reef-technologies/rt-security-collector when a collector-v<version> tag is pushed.
+
+on:
+  pull_request:
+    paths:
+      - "collector/**"
+      - ".github/workflows/collector.yml"
+  push:
+    tags:
+      - "collector-v*"
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/reef-technologies/rt-security-collector
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint the scripts
+        run: |
+          shellcheck collector/*.sh
+          python3 -m py_compile collector/presign.py
+          # A pre-signed URL from a static key, with a session token.
+          BUCKET=store AWS_DEFAULT_REGION=eu-central-1 AWS_ACCESS_KEY_ID=AKIDEXAMPLE \
+            AWS_SECRET_ACCESS_KEY=secret AWS_SESSION_TOKEN=token \
+            python3 collector/presign.py url hosts/runner/runs/test.tar.gz \
+            | grep -E '^https://store\.s3\.eu-central-1\.amazonaws\.com/hosts/runner/runs/test\.tar\.gz\?.*X-Amz-Security-Token=token.*X-Amz-Signature=[0-9a-f]{64}$'
+
+      - name: Build the image
+        run: |
+          # Tagged as collector/docker-compose.yml names it, so that Compose runs this build.
+          reference=$(sed -n 's/^ *image: *//p' collector/docker-compose.yml)
+          docker build --build-arg VERSION=test --build-arg REVISION="$GITHUB_SHA" -t "$reference" collector/
+
+      - name: Run it once on the runner, without an upload
+        run: |
+          compose=(docker compose -p collector-test -f collector/docker-compose.yml)
+          "${compose[@]}" run --rm -e HOST_ID=runner -e RUN_ONCE=1 -e DRY_RUN=1 rt-security-collector
+          "${compose[@]}" run --rm --entrypoint bash rt-security-collector -c '
+            set -euo pipefail
+            cd /var/lib/rt-security-collector && mkdir check && tar -xzf ./*.tar.gz -C check && cd check
+            ls -l . images
+            grep -E "^(host_id=runner|kernel_running=|reboot_required=)" facts.txt
+            grep -q "^ID=ubuntu" os-release
+            test -s kernel-packages.txt
+            python3 -c "import json; d = json.load(open(\"host-packages.syft.json\")); assert len(d[\"artifacts\"]) > 100, len(d[\"artifacts\"])"
+            # The collector itself runs, so its image has an SBOM.
+            grep -q rt-security-collector containers.jsonl
+            test -n "$(ls images/)"
+            # The SBOMs carry no lists of package files.
+            for sbom in host-packages.syft.json images/*.syft.json; do
+              python3 -c "import json, sys; assert not any(\"files\" in (a.get(\"metadata\") or {}) for a in json.load(open(sys.argv[1]))[\"artifacts\"]), sys.argv[1]" "$sbom"
+            done
+          '
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/collector-v')
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and push
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#collector-v}"
+          # The reference definition must name the version being published.
+          grep -q "image: $IMAGE:$version\$" collector/docker-compose.yml \
+            || { echo "collector/docker-compose.yml does not name $IMAGE:$version"; exit 1; }
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          docker build --pull --build-arg VERSION="$version" --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE:$version" collector/
+          docker push "$IMAGE:$version"
