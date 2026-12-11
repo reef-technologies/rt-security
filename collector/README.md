@@ -1,0 +1,70 @@
+# Host collector
+
+The collector of the vulnerability scanning (RT-135). Once a day it records what runs on a
+host and uploads it to the SBOM store:
+
+- the host record: OS release, running and installed kernel, whether a reboot is needed,
+  pending `apt` updates, the state of automatic updates, and every running container with
+  its image;
+- an SBOM of the host's package database;
+- an SBOM of every running image that it has not uploaded in the last 7 days.
+
+It holds no policy, no vulnerability database and no secrets of its own. The central scan,
+in the private `rt-security-state`, matches the SBOMs against the vulnerability database.
+This directory is public because every host pulls the image from here.
+
+## Image
+
+`ghcr.io/reef-technologies/rt-security-collector:<version>`, built from this directory by
+`.github/workflows/collector.yml` when a `collector-v<version>` tag is pushed. It contains
+Syft, the Docker CLI and the two scripts, on Ubuntu 24.04, for `amd64` only so far.
+
+## Running it
+
+It runs as a Compose service next to the project's containers:
+
+- **Template projects**, both deployment types, carry the service in their compose files and
+  receive it with the template. On `direct` hosts it starts with the next deploy; on `aws`
+  hosts with the next instance refresh.
+- **Other hosts** run `docker-compose.yml` from this directory on its own.
+
+[`docker-compose.yml`](docker-compose.yml) is the reference service definition. The
+container needs the Docker socket and reads a few host paths, all read-only:
+
+| Mount | For |
+|---|---|
+| `/var/lib/dpkg`, `/etc/os-release`, `/usr/lib/os-release` under `/hostpkg` | The SBOM of the host's packages; Syft catalogs only this directory. |
+| `/etc/apt`, `/var/lib/apt` under `/host` | Pending updates, read with the host's own `apt` configuration and lists. |
+| `/etc/systemd/system`, `/var/log` under `/host` | Whether automatic updates are enabled, and when they last ran. |
+| `/run` under `/host` | Whether the host needs a reboot. |
+| `/usr/local` under `/host` | AWS CLI v2 and its certificate bundle, which no package database lists. |
+
+It runs first 5 minutes after the container starts, so a deploy has started the project's
+containers by then, and then every 24 hours. One collector runs per host: the service has a
+fixed container name.
+
+## Configuration
+
+| Compose variable | Collector variable | Value |
+|---|---|---|
+| `RT_SECURITY_HOST_ID` | `HOST_ID` | The host's CADM name; for an `aws` deployment, its name, such as `project-prod`. Its prefix in the store. |
+| `RT_SECURITY_BUCKET` | `BUCKET` | The store's bucket. |
+| `RT_SECURITY_REGION` | `AWS_DEFAULT_REGION` | The bucket's region. |
+| `RT_SECURITY_ACCESS_KEY_ID`, `RT_SECURITY_SECRET_ACCESS_KEY` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | A credential that can only write under `hosts/<host-id>/`. |
+
+The values reach a host the same way as the deployment's other credentials:
+
+- `direct`: the project's `.env` on the server;
+- `aws`: the `secret.env` SSM parameter of the environment, which `cloud-init.sh` appends to `.env`
+  when an instance starts.
+
+Without `HOST_ID` and the credential the collector stays idle and says so in its log, so a
+project can take the template change before its host gets a credential.
+
+For a test, `RUN_ONCE=1` runs it once and exits, and `DRY_RUN=1` stops before the upload
+and leaves the archive in `/var/lib/rt-security-collector`.
+
+## What it changes on the host
+
+Nothing outside its container and its volume. It does not install packages, run `apt
+update` or touch Docker's images; Syft reads images through the Docker API.

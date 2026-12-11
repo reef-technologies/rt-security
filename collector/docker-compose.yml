@@ -1,0 +1,40 @@
+# The host collector as a Compose service. Template projects carry the same service in
+# their own compose files; a host outside the template runs this file on its own:
+#   docker compose -p rt-security-collector --env-file /etc/rt-security-collector/env up -d
+# The values come from the environment or the env file (see README.md).
+services:
+  rt-security-collector:
+    image: ghcr.io/reef-technologies/rt-security-collector:1.0.0
+    # One collector per host: a second project on the same host cannot start another one.
+    container_name: rt-security-collector
+    init: true
+    restart: unless-stopped
+    environment:
+      - HOST_ID=${RT_SECURITY_HOST_ID:-}
+      - BUCKET=${RT_SECURITY_BUCKET:-}
+      - AWS_DEFAULT_REGION=${RT_SECURITY_REGION:-}
+      - AWS_ACCESS_KEY_ID=${RT_SECURITY_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${RT_SECURITY_SECRET_ACCESS_KEY:-}
+    volumes:
+      # The Docker socket, to list the running containers and read their images.
+      # It is equivalent to root on the host; Alloy and cAdvisor have the same access.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # What Syft catalogs: the package database and the OS release.
+      - /var/lib/dpkg:/hostpkg/var/lib/dpkg:ro
+      - /etc/os-release:/hostpkg/etc/os-release:ro
+      - /usr/lib/os-release:/hostpkg/usr/lib/os-release:ro
+      # What the host record reads: pending updates, automatic updates, reboot, AWS CLI.
+      - /etc/apt:/host/etc/apt:ro
+      - /var/lib/apt:/host/var/lib/apt:ro
+      - /etc/systemd/system:/host/etc/systemd/system:ro
+      - /var/log:/host/var/log:ro
+      - /run:/host/run:ro
+      - /usr/local:/host/usr/local:ro
+      # Which image SBOMs were uploaded in the last 7 days.
+      - rt-security-collector:/var/lib/rt-security-collector
+    # Syft needed 848 MB for a 1.6 GB image with one worker.
+    mem_limit: 1536m
+    cpus: 1
+
+volumes:
+  rt-security-collector:
