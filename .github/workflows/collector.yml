@@ -28,7 +28,14 @@ jobs:
           persist-credentials: false
 
       - name: Lint the scripts
-        run: shellcheck collector/*.sh
+        run: |
+          shellcheck collector/*.sh
+          python3 -m py_compile collector/presign.py
+          # A pre-signed URL from a static key, with a session token.
+          BUCKET=store AWS_DEFAULT_REGION=eu-central-1 AWS_ACCESS_KEY_ID=AKIDEXAMPLE \
+            AWS_SECRET_ACCESS_KEY=secret AWS_SESSION_TOKEN=token \
+            python3 collector/presign.py url hosts/runner/runs/test.tar.gz \
+            | grep -E '^https://store\.s3\.eu-central-1\.amazonaws\.com/hosts/runner/runs/test\.tar\.gz\?.*X-Amz-Security-Token=token.*X-Amz-Signature=[0-9a-f]{64}$'
 
       - name: Build the image
         run: |

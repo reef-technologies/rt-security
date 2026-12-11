@@ -14,9 +14,9 @@
 #   HOST_ID     the host's CADM name, or the deployment's name on AWS; its prefix in the store
 # For the upload, one of:
 #   PUT_URL     a pre-signed URL for the archive, made by whoever runs the collector
-#   BUCKET, AWS_DEFAULT_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
-#               a credential that can only write under hosts/<host-id>/;
-#               the collector signs the upload with it
+#   BUCKET, AWS_DEFAULT_REGION and a credential that can only write under hosts/<host-id>/:
+#               AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or else the EC2 instance role;
+#               presign.py signs the upload with it
 # Optional environment:
 #   WORK           work directory, default /var/lib/rt-security-collector (a volume)
 #   MAX_IMAGE_MB   images larger than this are not scanned, default 6000
@@ -210,41 +210,8 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "collector: host=$HOST_ID dry run, archive $ARCHIVE ($(stat -c %s "$ARCHIVE") bytes) not uploaded"
   exit 0
 fi
-if [ -z "$PUT_URL" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then
-  PUT_URL="$(KEY="hosts/$HOST_ID/runs/$STAMP.tar.gz" python3 - << 'PRESIGN'
-"""Print a pre-signed S3 PUT URL for KEY (SigV4 query-string authentication)."""
-import datetime
-import hashlib
-import hmac
-import os
-import urllib.parse
-
-bucket, region, key = os.environ["BUCKET"], os.environ["AWS_DEFAULT_REGION"], os.environ["KEY"]
-host = f"{bucket}.s3.{region}.amazonaws.com"
-moment = datetime.datetime.now(datetime.timezone.utc)
-amz_date, day = moment.strftime("%Y%m%dT%H%M%SZ"), moment.strftime("%Y%m%d")
-scope = f"{day}/{region}/s3/aws4_request"
-uri = "/" + urllib.parse.quote(key, safe="/~")
-params = {
-    "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
-    "X-Amz-Credential": f"{os.environ['AWS_ACCESS_KEY_ID']}/{scope}",
-    "X-Amz-Date": amz_date,
-    "X-Amz-Expires": "900",
-    "X-Amz-SignedHeaders": "host",
-}
-query = "&".join(f"{urllib.parse.quote(k, safe='')}={urllib.parse.quote(v, safe='')}" for k, v in sorted(params.items()))
-request = "\n".join(["PUT", uri, query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"])
-to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(request.encode()).hexdigest()])
-signing = ("AWS4" + os.environ["AWS_SECRET_ACCESS_KEY"]).encode()
-for part in (day, region, "s3", "aws4_request"):
-    signing = hmac.new(signing, part.encode(), hashlib.sha256).digest()
-signature = hmac.new(signing, to_sign.encode(), hashlib.sha256).hexdigest()
-print(f"https://{host}{uri}?{query}&X-Amz-Signature={signature}")
-PRESIGN
-  )"
-fi
-if [ -z "$PUT_URL" ]; then
-  echo "collector: no upload: set PUT_URL, or BUCKET, AWS_DEFAULT_REGION and a credential" >&2
+if [ -z "$PUT_URL" ] && ! PUT_URL="$(python3 /usr/local/bin/presign.py url "hosts/$HOST_ID/runs/$STAMP.tar.gz")"; then
+  echo "collector: no upload: set PUT_URL, or BUCKET, AWS_DEFAULT_REGION and a credential or an instance role" >&2
   exit 3
 fi
 curl -fsS --retry 3 -X PUT --upload-file "$ARCHIVE" "$PUT_URL" > /dev/null

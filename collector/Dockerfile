@@ -10,7 +10,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=syft /syft /usr/local/bin/syft
-COPY --chmod=0755 collector.sh entrypoint.sh /usr/local/bin/
+COPY --chmod=0755 collector.sh entrypoint.sh presign.py /usr/local/bin/
 
 ARG VERSION=dev
 ARG REVISION=

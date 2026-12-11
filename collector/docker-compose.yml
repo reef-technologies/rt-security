@@ -9,6 +9,8 @@ services:
     container_name: rt-security-collector
     init: true
     restart: unless-stopped
+    # On an EC2 instance whose role may write under hosts/<host-id>/ of the store, the access
+    # key may stay empty: the collector then uses the instance role.
     environment:
       - HOST_ID=${RT_SECURITY_HOST_ID:-}
       - BUCKET=${RT_SECURITY_BUCKET:-}

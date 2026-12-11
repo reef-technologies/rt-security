@@ -50,16 +50,18 @@ fixed container name.
 | `RT_SECURITY_HOST_ID` | `HOST_ID` | The host's CADM name; for an `aws` deployment, its name, such as `project-prod`. Its prefix in the store. |
 | `RT_SECURITY_BUCKET` | `BUCKET` | The store's bucket. |
 | `RT_SECURITY_REGION` | `AWS_DEFAULT_REGION` | The bucket's region. |
-| `RT_SECURITY_ACCESS_KEY_ID`, `RT_SECURITY_SECRET_ACCESS_KEY` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | A credential that can only write under `hosts/<host-id>/`. |
+| `RT_SECURITY_ACCESS_KEY_ID`, `RT_SECURITY_SECRET_ACCESS_KEY` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | A credential that can only write under `hosts/<host-id>/`. Not needed on an EC2 instance whose role can. |
 
-The values reach a host the same way as the deployment's other credentials:
+- **`direct`:** the values go into the project's `.env` on the server.
+- **`aws`:** nothing has to be set per project. The template's terraform does it:
+  - it writes the host ID (the deployment's name), the bucket and its region into the service;
+  - it allows the instance role `s3:PutObject` on `hosts/<name>-<env>/*` of the store, and nothing else;
+  - the collector signs its upload with the role's temporary credential, read from the instance metadata service (IMDSv2).
 
-- `direct`: the project's `.env` on the server;
-- `aws`: the `secret.env` SSM parameter of the environment, which `cloud-init.sh` appends to `.env`
-  when an instance starts.
+  A container reaches the metadata service when the instance's hop limit is 2, the default of current Ubuntu AMIs.
 
-Without `HOST_ID` and the credential the collector stays idle and says so in its log, so a
-project can take the template change before its host gets a credential.
+Without a host ID, a store and a credential, the collector stays idle and says so in its log. A
+project can therefore take the template change before its host is set up.
 
 For a test, `RUN_ONCE=1` runs it once and exits, and `DRY_RUN=1` stops before the upload
 and leaves the archive in `/var/lib/rt-security-collector`.
