@@ -7,7 +7,7 @@ on:
   pull_request:
     paths:
       - "collector/**"
-      - "tests/test_collector_upload.py"
+      - "tests/test_collector_*.py"
       - ".github/workflows/collector.yml"
   push:
     tags:
@@ -28,10 +28,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Lint the scripts and test the upload
+      - name: Lint the scripts and run the tests
         run: |
           shellcheck collector/*.sh
           python3 tests/test_collector_upload.py -v
+          python3 tests/test_collector_run.py -v
 
       - name: Build the image
         run: |
@@ -54,7 +55,10 @@ jobs:
             # The collector itself runs, so its image has an SBOM.
             grep -q rt-security-collector containers.jsonl
             test -n "$(ls images/)"
-            # The SBOMs carry no lists of package files.
+            # The SBOMs carry no image configuration, which may hold secrets, and no lists of package files.
+            for sbom in images/*.syft.json; do
+              python3 -c "import json, sys; m = json.load(open(sys.argv[1]))[\"source\"][\"metadata\"]; assert m[\"imageID\"] and not {\"config\", \"manifest\"} & m.keys(), sorted(m)" "$sbom"
+            done
             for sbom in host-packages.syft.json images/*.syft.json; do
               python3 -c "import json, sys; assert not any(\"files\" in (a.get(\"metadata\") or {}) for a in json.load(open(sys.argv[1]))[\"artifacts\"]), sys.argv[1]" "$sbom"
             done

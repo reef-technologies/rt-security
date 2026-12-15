@@ -9,6 +9,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -17,7 +18,7 @@ COLLECTOR = Path(__file__).resolve().parent.parent / "collector"
 sys.path.insert(0, str(COLLECTOR))
 import presign  # noqa: E402
 
-NAME = "20261215T120000Z.tar.gz"
+NAME = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ.tar.gz")
 LOGIN = "rt|server_group=rt_rat;env=prod"
 STORE = {"BUCKET": "store", "AWS_DEFAULT_REGION": "eu-central-1", "AWS_ACCESS_KEY_ID": "AKIDEXAMPLE",
          "AWS_SECRET_ACCESS_KEY": "secret", "AWS_SESSION_TOKEN": "token"}
@@ -74,6 +75,13 @@ class SignerTest(unittest.TestCase):
         for name in ("/", "/other.tar.gz", "/..%2F" + NAME, "/" + NAME + "?x=y"):
             self.assertEqual(self.ask(LOGIN, name)[0], 400, name)
 
+    def test_only_names_close_to_now(self):
+        now = datetime.now(timezone.utc)
+        for hours, status in ((-100, 400), (-13, 400), (-11, 200), (0, 200), (2, 400)):
+            name = (now + timedelta(hours=hours)).strftime("/%Y%m%dT%H%M%SZ.tar.gz")
+            self.assertEqual(self.ask(LOGIN, name)[0], status, hours)
+        self.assertEqual(self.ask(LOGIN, "/99999999T999999Z.tar.gz")[0], 400)
+
     def test_no_credential(self):
         with mock.patch.object(presign, "credential", return_value=None):
             self.assertEqual(self.ask(LOGIN)[0], 503)
@@ -119,8 +127,9 @@ class UploadedListTest(unittest.TestCase):
         one = state(HOST_ID="a", BUCKET="b")
         self.assertEqual(one, state(HOST_ID="a", BUCKET="b"))
         others = [state(HOST_ID="renamed", BUCKET="b"), state(HOST_ID="a", BUCKET="new"),
-                  state(HOST_ID="a", GATEWAY_URL="https://g", GATEWAY_USER="a")]
-        self.assertEqual(len({one, *others}), 4)
+                  state(HOST_ID="a", GATEWAY_URL="https://g", GATEWAY_USER="a"),
+                  state(HOST_ID="a", BUCKET="b", AWS_DEFAULT_REGION="us-east-1")]
+        self.assertEqual(len({one, *others}), 5)
 
 
 if __name__ == "__main__":

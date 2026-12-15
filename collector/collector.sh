@@ -22,8 +22,10 @@
 #   WORK           work directory, default /var/lib/rt-security-collector (a volume)
 #   MAX_IMAGE_MB   images larger than this are not scanned, default 6000
 #   REUPLOAD_DAYS  the SBOM of an image is uploaded again after this many days, default 7
+#   SYFT_TIMEOUT   seconds for the SBOM of one image, default 1800
 #   TEXTFILE_DIR   node-exporter textfile directory for the time of the last upload
 #   DRY_RUN        when 1, build the archive and stop before the upload
+#   HOST_DIR, PKG_DIR  where the host's paths are mounted, default /host and /hostpkg
 set -euo pipefail
 export LC_ALL=C
 
@@ -32,11 +34,13 @@ WORK="${WORK:-/var/lib/rt-security-collector}"
 PUT_URL="${PUT_URL:-}"
 MAX_IMAGE_MB="${MAX_IMAGE_MB:-6000}"
 REUPLOAD_DAYS="${REUPLOAD_DAYS:-7}"
+SYFT_TIMEOUT="${SYFT_TIMEOUT:-1800}"
 TEXTFILE_DIR="${TEXTFILE_DIR:-}"
 DRY_RUN="${DRY_RUN:-0}"
 VERSION="${COLLECTOR_VERSION:-dev}"
-HOST=/host
-PKG=/hostpkg
+HOST="${HOST_DIR:-/host}"
+PKG="${PKG_DIR:-/hostpkg}"
+PRESIGN="$(dirname "$(readlink -f "$0")")/presign.py"
 # Syft: one worker, because its default of four per CPU exceeded 1 GB on a 1.6 GB image;
 # no per-file records, which change nothing for matching.
 export SYFT_CHECK_FOR_APP_UPDATE=false SYFT_PARALLELISM=1 SYFT_FILE_METADATA_SELECTION=none
@@ -56,10 +60,23 @@ OUT="$WORK/run"
 # What was uploaded counts only for the place it went to: after a change of the store or of the
 # host's name there, the images' SBOMs are uploaded again.
 STATE="$WORK/uploaded-images-$(printf '%s\n' "$HOST_ID" "${GATEWAY_URL:-}" "${GATEWAY_USER:-}" "${BUCKET:-}" \
-  | sha256sum | cut -c1-16).tsv"
+  "${AWS_DEFAULT_REGION:-}" | sha256sum | cut -c1-16).tsv"
 NEW_IMAGES="$WORK/new-images.txt"
+# Syft unpacks images here. When it is killed it leaves them behind, so this script removes them.
+export TMPDIR="$WORK/tmp"
 mkdir -p "$WORK"
-rm -rf "$OUT" "$WORK"/*.tar.gz
+exec 9> "$WORK/lock"
+if ! flock -n 9; then
+  echo "collector: another run is using $WORK" >&2
+  exit 4
+fi
+# Ask before the work, not only after it: without an upload the SBOMs would be made in vain.
+if [ -z "$PUT_URL" ] && [ "$DRY_RUN" != "1" ] && ! python3 "$PRESIGN" url "$STAMP.tar.gz" > /dev/null; then
+  echo "collector: no upload URL; README.md describes the configuration" >&2
+  exit 3
+fi
+rm -rf "$OUT" "$TMPDIR" "$WORK"/*.tar.gz
+mkdir -p "$TMPDIR"
 mkdir -p "$OUT/images"
 touch "$STATE"
 : > "$NEW_IMAGES"
@@ -69,7 +86,7 @@ T_START=$(now)
 
 # --- host facts ----------------------------------------------------------------
 # The container shares the host's kernel, so uname and /proc describe the host.
-# Syft writes image layers under /tmp, which lies on the filesystem of Docker's data root.
+free_mb() { df -Pm "$TMPDIR" 2> /dev/null | awk 'NR==2 {print $4}'; }
 {
   echo "host_id=$HOST_ID"
   echo "collected_at=$(date -u -d "@$EPOCH" +%FT%TZ)"
@@ -78,7 +95,7 @@ T_START=$(now)
   echo "arch=$(uname -m)"
   echo "cpus=$(nproc)"
   echo "mem_total_mb=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)"
-  echo "docker_root_free_mb=$(df -Pm /tmp 2> /dev/null | awk 'NR==2 {print $4}')"
+  echo "docker_root_free_mb=$(free_mb)"
   echo "reboot_required=$([ -e "$HOST/run/reboot-required" ] && echo yes || echo no)"
   # Software installed outside the package manager is invisible to the SBOM of the
   # package database; AWS CLI v2 and its certificate bundle are recorded by hand.
@@ -100,19 +117,27 @@ dpkg-query --admindir="$PKG/var/lib/dpkg" -W -f='${db:Status-Abbrev} ${Package} 
 # builds them in memory instead.
 archs=("$(dpkg --print-architecture)")
 if [ -s "$PKG/var/lib/dpkg/arch" ]; then mapfile -t archs < "$PKG/var/lib/dpkg/arch"; fi
-cat > /tmp/apt-host.conf << EOF
+cat > "$WORK/apt-host.conf" << EOF
 Dir "$HOST/";
 Dir::State::status "$PKG/var/lib/dpkg/status";
 Dir::Cache::pkgcache "";
 Dir::Cache::srcpkgcache "";
 APT::Architectures { $(printf '"%s"; ' "${archs[@]}")};
 EOF
-export APT_CONFIG=/tmp/apt-host.conf
-apt list --upgradable > "$OUT/apt-upgradable.txt" 2> /dev/null || true
+export APT_CONFIG="$WORK/apt-host.conf"
+# An empty answer must not pass for an updated host: when apt fails or the host has no package
+# lists, the record has no file, and the central scan knows that it cannot tell.
+if ! compgen -G "$HOST/var/lib/apt/lists/*_Packages*" > /dev/null; then
+  echo "apt list failed: the host has no package lists" >> "$OUT/errors.txt"
+elif ! apt list --upgradable > "$OUT/apt-upgradable.txt" 2> "$WORK/apt.err"; then
+  rm -f "$OUT/apt-upgradable.txt"
+  # Not apt's own message: it may quote a source with a password.
+  echo "apt list failed: run 'apt list --upgradable' on the host" >> "$OUT/errors.txt"
+fi
 
-# Package sources, with any embedded credentials removed.
+# Package sources, only the server of each URL: a private one may have a token in its path.
 grep -rhE '^(deb |URIs:|Suites:|Components:)' "$HOST/etc/apt/sources.list" "$HOST/etc/apt/sources.list.d/" 2> /dev/null \
-  | sed -E 's#://[^@/ ]+@#://REDACTED@#' > "$OUT/apt-sources.txt" || true
+  | sed -E 's#://([^/ ]*@)?([^/ ]+)[^ ]*#://\2#g' > "$OUT/apt-sources.txt" || true
 
 # State of automatic updates. A container cannot ask the host's systemd whether a unit is
 # active, so only whether it is enabled is read, from the links in /etc/systemd/system.
@@ -150,7 +175,9 @@ done > "$OUT/containers.jsonl"
 # Of the image's environment only DEPLOY_SHA is read, which some deploys set to the deployed commit.
 IMAGE_IDS=""
 : > "$OUT/images-missing.txt"
-for iid in $(docker ps -q | xargs -r docker inspect --format '{{.Image}}' | sort -u); do
+# From the list above, not from a second `docker ps`: a deploy in between would make them differ.
+mapfile -t used_images < <(sed -nE 's/^\{"name":"[^"]*","image_id":"([^"]+)".*/\1/p' "$OUT/containers.jsonl" | sort -u)
+for iid in "${used_images[@]}"; do
   if docker image inspect --format \
     '{"image_id":{{json .Id}},"repo_tags":{{json .RepoTags}},"repo_digests":{{json .RepoDigests}},"created":{{json .Created}},"size":{{json .Size}},"labels":{{json (index .Config "Labels")}},"deploy_sha":"{{range (index .Config "Env")}}{{if eq (index (split . "=") 0) "DEPLOY_SHA"}}{{index (split . "=") 1}}{{end}}{{end}}"}' \
     "$iid" 2>> "$OUT/errors.txt"; then
@@ -163,18 +190,22 @@ done > "$OUT/images.jsonl"
 # --- SBOMs ------------------------------------------------------------------------
 printf 'what\tseconds\texit\tbytes\tmax_rss_mb\n' > "$OUT/timings.tsv"
 
-# drop_file_lists <SBOM>
-# Syft lists every file a package owns, with its digest, in the package's metadata: on a host
-# that is over 90 % of the SBOM. Grype matches packages by name and version, and finds the same
-# vulnerabilities without the lists, so they are dropped before the upload. On failure the SBOM
-# stays as Syft wrote it.
-drop_file_lists() {
+# reduce_sbom <SBOM>
+# Drops what the central scan does not need; Grype finds the same vulnerabilities without it:
+# - The image's configuration and manifest. The configuration has the image's environment and
+#   build arguments, so a secret that someone built into an image.
+# - The list of files each package owns, with their digests: on a host over 90 % of the SBOM.
+# On failure there is no SBOM, as the one Syft wrote must not leave the host.
+reduce_sbom() {
   if python3 - "$1" "$1.tmp" << 'PYTHON'
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as f:
     sbom = json.load(f)
+if isinstance(sbom["source"].get("metadata"), dict):
+    for field in ("config", "manifest"):
+        sbom["source"]["metadata"].pop(field, None)
 for artifact in sbom.get("artifacts", []):
     if isinstance(artifact.get("metadata"), dict):
         artifact["metadata"].pop("files", None)
@@ -184,7 +215,8 @@ PYTHON
   then
     mv "$1.tmp" "$1"
   else
-    rm -f "$1.tmp"
+    rm -f "$1.tmp" "$1"
+    return 1
   fi
 }
 
@@ -193,17 +225,21 @@ PYTHON
 # Its peak resident memory is recorded to size the container's memory limit.
 run_syft() {
   local label="$1" outfile="$2" source="$3" t0 rc=0 rss_kb
+  rm -rf "$TMPDIR"
+  mkdir -p "$TMPDIR"
   t0=$(now)
-  /usr/bin/time -f %M -o "$outfile.rss" syft scan "$source" -o syft-json -q > "$outfile" 2> "$outfile.err" || rc=$?
+  /usr/bin/time -f %M -o "$outfile.rss" timeout -k 30 "$SYFT_TIMEOUT" syft scan "$source" -o syft-json -q > "$outfile" 2> "$outfile.err" || rc=$?
   rss_kb=$(tail -n 1 "$outfile.rss" 2> /dev/null || true)
-  rm -f "$outfile.rss"
+  rm -rf "$outfile.rss" "$TMPDIR"
+  mkdir -p "$TMPDIR"
   if [ "$rc" = 0 ]; then
-    drop_file_lists "$outfile"
+    reduce_sbom "$outfile" 2>> "$outfile.err" || rc=reduce-failed
   fi
-  printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$(elapsed "$t0" "$(now)")" "$rc" "$(stat -c %s "$outfile")" \
+  printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$(elapsed "$t0" "$(now)")" "$rc" \
+    "$(stat -c %s "$outfile" 2> /dev/null || echo 0)" \
     "$([[ "$rss_kb" =~ ^[0-9]+$ ]] && echo $((rss_kb / 1024)))" >> "$OUT/timings.tsv"
   [ -s "$outfile.err" ] || rm -f "$outfile.err"
-  return "$rc"
+  [ "$rc" = 0 ]
 }
 
 # Whether the SBOM of an image was uploaded in the last REUPLOAD_DAYS days.
@@ -214,15 +250,21 @@ uploaded_recently() {
 
 run_syft host-packages "$OUT/host-packages.syft.json" "dir:$PKG" || rm -f "$OUT/host-packages.syft.json"
 
-FREE_MB=$(df -Pm /tmp 2> /dev/null | awk 'NR==2 {print $4}')
 for iid in $IMAGE_IDS; do
   short="${iid#sha256:}"
   if uploaded_recently "$iid"; then
     printf '%s\t0\tuploaded-recently\t0\t\n' "image:$short" >> "$OUT/timings.tsv"
     continue
   fi
-  size_mb=$(($(docker image inspect --format '{{.Size}}' "$iid") / 1048576))
-  if [ "$size_mb" -gt "$MAX_IMAGE_MB" ] || [ "${FREE_MB:-0}" -lt $((size_mb * 3)) ]; then
+  size=$(docker image inspect --format '{{.Size}}' "$iid" 2> /dev/null) || size=""
+  if ! [[ "$size" =~ ^[0-9]+$ ]]; then
+    # A deploy has removed it since the list was made.
+    printf '%s\t0\timage-gone\t0\t\n' "image:$short" >> "$OUT/timings.tsv"
+    continue
+  fi
+  size_mb=$((size / 1048576))
+  free=$(free_mb)
+  if [ "$size_mb" -gt "$MAX_IMAGE_MB" ] || [ "${free:-0}" -lt $((size_mb * 3)) ]; then
     printf '%s\t0\tskipped-size-%sMB\t0\t\n' "image:$short" "$size_mb" >> "$OUT/timings.tsv"
     continue
   fi
@@ -242,11 +284,18 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "collector: host=$HOST_ID dry run, archive $ARCHIVE ($(stat -c %s "$ARCHIVE") bytes) not uploaded"
   exit 0
 fi
-if [ -z "$PUT_URL" ] && ! PUT_URL="$(python3 /usr/local/bin/presign.py url "$STAMP.tar.gz")"; then
-  echo "collector: no upload URL; README.md describes the configuration" >&2
+if [ -z "$PUT_URL" ] && ! PUT_URL="$(python3 "$PRESIGN" url "$STAMP.tar.gz")"; then
+  echo "collector: no upload URL" >&2
   exit 3
 fi
-curl -fsS --retry 3 -X PUT --upload-file "$ARCHIVE" "$PUT_URL" > /dev/null
+# The URL is a credential, so curl reads it from stdin: the process list would show an argument.
+# S3 redirects when the region is wrong, which curl does not take for a failure, hence the 200.
+status=$(curl -sS --retry 3 --connect-timeout 30 --max-time 900 -X PUT --upload-file "$ARCHIVE" \
+  --output /dev/null --write-out '%{http_code}' --config - <<< "url = \"$PUT_URL\"") || true
+if [ "$status" != 200 ]; then
+  echo "collector: the store answered $status to the upload" >&2
+  exit 5
+fi
 
 # Only an uploaded SBOM counts as uploaded; entries older than REUPLOAD_DAYS are dropped.
 while read -r iid; do printf '%s\t%s\n' "$iid" "$EPOCH"; done < "$NEW_IMAGES" >> "$STATE"
