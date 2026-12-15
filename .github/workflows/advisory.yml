@@ -795,10 +795,14 @@ jobs:
                   body += [f"gitleaks scanned {scope}. Treat a real secret as leaked: rotate it first, then remove it.",
                            "", "| Rule | File | Line | Commit | Fingerprint for `.gitleaksignore` |", "|---|---|---|---|---|"]
                   for leak in leaks:
-                      body.append(row([leak.get("RuleID", ""), leak.get("File", ""), leak.get("StartLine", ""),
+                      path = leak.get("File", "")
+                      # For a file with a merge conflict, gitleaks keeps the "b/" of git's diff in the path.
+                      if path.startswith("b/") and not Path(root, path).exists():
+                          path = path[2:]
+                      body.append(row([leak.get("RuleID", ""), path, leak.get("StartLine", ""),
                                        str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]))
                       notes.append((SECRET_PRIORITY, annotation(
-                          leak.get("File", ""), f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
+                          path, f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
                           "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))))
               else:
                   body.append(f"No secrets found in {scope}.")

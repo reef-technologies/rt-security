@@ -96,7 +96,8 @@ class SecretScanTest(unittest.TestCase):
         (self.repo / "settings.py").write_text(f'debug = False\napi_key = "{self.random_value}"\n')
         self.git("commit", "-q", "-am", "Merge master")
         leaks = self.scan(master, self.git("rev-parse", "HEAD"))
-        self.assertEqual([leak["File"] for leak in leaks], ["settings.py"])
+        # gitleaks does not strip git's prefix from a file with a conflict; the policy step does.
+        self.assertEqual([leak["File"] for leak in leaks], ["b/settings.py"])
 
     def test_pull_request_is_compared_with_the_base_it_was_merged_with(self):
         # The base in the event is older than the base branch, which the pull request has merged.

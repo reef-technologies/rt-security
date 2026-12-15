@@ -248,6 +248,13 @@ class PolicyTest(PolicyTestCase):
         self.assertIn("::warning title=More findings::3 more annotations were left out.", stdout)
         self.assertIn("- 12 vulnerabilities in 12 dependencies", summary)
 
+    def test_path_of_a_secret_in_a_merge_commit(self):
+        _, stdout, summary = self.run_policy({"matches": []}, leaks=[leak(path="b/settings.py")])
+        self.assertIn("::error file=settings.py,line=3,", stdout)
+        self.assertIn("| generic-api-key | settings.py | 3 |", summary)
+        # As gitleaks computes it, so that it works in .gitleaksignore.
+        self.assertIn(":b/settings.py:generic-api-key:3 |", summary)
+
     def test_secret_turns_red_without_printing_it(self):
         code, stdout, summary = self.run_policy({"matches": []}, leaks=[leak()])
         self.assertEqual(code, 1)
