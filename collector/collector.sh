@@ -10,12 +10,13 @@
 #   /hostpkg  the package database and os-release, the only things Syft catalogs there
 #   /host     apt state and configuration, systemd unit links, logs, /run and /usr/local
 #
-# Required environment:
-#   HOST_ID     the host's CADM name, or the deployment's name on AWS; its prefix in the store
 # For the upload, one of:
+#   GATEWAY_URL, GATEWAY_USER and GATEWAY_PASSWORD
+#               a gateway that gives the host a pre-signed URL; the login there decides the
+#               host's prefix in the store
 #   PUT_URL     a pre-signed URL for the archive, made by whoever runs the collector
-#   BUCKET, AWS_DEFAULT_REGION and a credential that can only write under hosts/<host-id>/:
-#               AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or else the EC2 instance role;
+#   HOST_ID, BUCKET, AWS_DEFAULT_REGION and a credential that can only write under
+#               hosts/<HOST_ID>/, the host's prefix in the store: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or else the EC2 instance role;
 #               presign.py signs the upload with it
 # Optional environment:
 #   WORK           work directory, default /var/lib/rt-security-collector (a volume)
@@ -26,7 +27,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-HOST_ID="${HOST_ID:?HOST_ID is required}"
+HOST_ID="${HOST_ID:-${GATEWAY_USER:?HOST_ID or GATEWAY_USER is required}}"
 WORK="${WORK:-/var/lib/rt-security-collector}"
 PUT_URL="${PUT_URL:-}"
 MAX_IMAGE_MB="${MAX_IMAGE_MB:-6000}"
@@ -52,7 +53,10 @@ fi
 EPOCH="$(date -u +%s)"
 STAMP="$(date -u -d "@$EPOCH" +%Y%m%dT%H%M%SZ)"
 OUT="$WORK/run"
-STATE="$WORK/uploaded-images.tsv"
+# What was uploaded counts only for the place it went to: after a change of the store or of the
+# host's name there, the images' SBOMs are uploaded again.
+STATE="$WORK/uploaded-images-$(printf '%s\n' "$HOST_ID" "${GATEWAY_URL:-}" "${GATEWAY_USER:-}" "${BUCKET:-}" \
+  | sha256sum | cut -c1-16).tsv"
 NEW_IMAGES="$WORK/new-images.txt"
 mkdir -p "$WORK"
 rm -rf "$OUT" "$WORK"/*.tar.gz
@@ -238,8 +242,8 @@ if [ "$DRY_RUN" = "1" ]; then
   echo "collector: host=$HOST_ID dry run, archive $ARCHIVE ($(stat -c %s "$ARCHIVE") bytes) not uploaded"
   exit 0
 fi
-if [ -z "$PUT_URL" ] && ! PUT_URL="$(python3 /usr/local/bin/presign.py url "hosts/$HOST_ID/runs/$STAMP.tar.gz")"; then
-  echo "collector: no upload: set PUT_URL, or BUCKET, AWS_DEFAULT_REGION and a credential or an instance role" >&2
+if [ -z "$PUT_URL" ] && ! PUT_URL="$(python3 /usr/local/bin/presign.py url "$STAMP.tar.gz")"; then
+  echo "collector: no upload URL; README.md describes the configuration" >&2
   exit 3
 fi
 curl -fsS --retry 3 -X PUT --upload-file "$ARCHIVE" "$PUT_URL" > /dev/null
