@@ -9,8 +9,8 @@ With GATEWAY_URL the URL comes from such a gateway, which is asked with the host
 GATEWAY_USER and GATEWAY_PASSWORD. The login decides where the host may write. The host holds
 no credential of the store.
 
-Without GATEWAY_URL the URL is signed here, for hosts/HOST_ID/runs/NAME. The store is BUCKET in AWS_DEFAULT_REGION. The credential is AWS_ACCESS_KEY_ID and
-AWS_SECRET_ACCESS_KEY (with AWS_SESSION_TOKEN, if any) from the environment or, without them,
+Without GATEWAY_URL the URL is signed here, for hosts/HOST_ID/runs/NAME. The store is BUCKET in
+AWS_DEFAULT_REGION. The credential is AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (with AWS_SESSION_TOKEN, if any) from the environment or, without them,
 the EC2 instance role from the instance metadata service (IMDSv2). The role needs only
 s3:PutObject on hosts/<host-id>/* of the store. A container reaches the metadata service
 when the instance's hop limit for it is 2, the default of current Ubuntu AMIs.
@@ -34,7 +34,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# "@" is in neither part, so two logins never share a host ID.
+# "@" is in neither part, so only logins that differ in the tenant alone share a host ID. They are one
+# deployment: the gateway's server groups are unique across tenants, and a move to another tenant adds a login.
 LOGIN = re.compile(r"[\w.-]{1,64}\|server_group=([\w.-]{1,128});env=([\w.-]{1,64})", re.ASCII)
 ARCHIVE = re.compile(r"\d{8}T\d{6}Z\.tar\.gz", re.ASCII)
 IMDS = "http://169.254.169.254/latest"

@@ -59,6 +59,7 @@ The collector uploads in one of two ways:
 - **With the host's login on the monitoring gateway,** the one its logs already use. The gateway
   answers with a URL that is valid for 15 minutes and for one archive, and the login decides the
   host's prefix in the store: `rt|server_group=rt_rat;env=prod` writes under `hosts/rt_rat@prod/`.
+  The tenant, here `rt`, is not part of it: a deployment that moves to another keeps its prefix.
   The host needs no new secret, no host ID and no AWS account that the store knows. Each host
   needs a login of its own: two hosts with one login would overwrite each other's record.
 - **With a credential of the store,** for a host without such a login.
@@ -115,6 +116,11 @@ and then names the login in `X-Gateway-Login`. Only the gateway may reach its po
 
         proxy_set_header Authorization "";
         proxy_set_header X-Gateway-Login $remote_user;
-        proxy_pass http://rt-security-signer:8080;
+
+        # A variable, so that nginx starts while the signer is down: it resolves a literal name once,
+        # at startup, and refuses to start without an answer. 127.0.0.11 is Docker's DNS.
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        set $rt_security_signer http://rt-security-signer:8080;
+        proxy_pass $rt_security_signer;
     }
 ```
