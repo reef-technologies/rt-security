@@ -9,8 +9,10 @@ host and uploads it to the SBOM store:
 - an SBOM of the host's package database;
 - an SBOM of every running image that it has not uploaded in the last 7 days.
 
-The SBOMs are Syft's JSON without the lists of files each package owns. On a host those lists
-are over 90 % of the SBOM, and Grype finds the same vulnerabilities without them. A day's
+The SBOMs are Syft's JSON without the lists of files each package owns and without the image's
+configuration. On a host those lists are over 90 % of the SBOM. The configuration has the image's
+environment and build arguments, where a secret may be. Grype finds the same vulnerabilities
+without them. A day's
 upload from a host is then a few hundred KB, more when it carries image SBOMs.
 
 It holds no policy, no vulnerability database and no secrets of its own. The central scan,
@@ -43,7 +45,7 @@ container needs the Docker socket and reads a few host paths, all read-only:
 | `/run` under `/host` | Whether the host needs a reboot. |
 | `/usr/local` under `/host` | AWS CLI v2 and its certificate bundle, which no package database lists. |
 
-It runs first 5 minutes after the container starts, so a deploy has started the project's
+It runs first 5 to 10 minutes after the container starts, so a deploy has started the project's
 containers by then, and then every 24 hours; after a failed run it tries again in an hour. One
 collector per host is enough. A second one, of another project on the host, does no harm to the
 first: with the same login or host ID it uploads the same record again, and with another one the
@@ -61,7 +63,8 @@ The collector uploads in one of two ways:
   host's prefix in the store: `rt|server_group=rt_rat;env=prod` writes under `hosts/rt_rat@prod/`.
   The tenant, here `rt`, is not part of it: a deployment that moves to another keeps its prefix.
   The host needs no new secret, no host ID and no AWS account that the store knows. Each host
-  needs a login of its own: two hosts with one login would overwrite each other's record.
+  needs a login of its own: two hosts with one login take turns under one host ID, and the central scan
+  lists it as failed.
 - **With a credential of the store,** for a host without such a login.
 
 | Compose variable | Collector variable | Value |
@@ -78,8 +81,9 @@ reads its temporary credential from the instance metadata service (IMDSv2). A co
 that service when the instance's hop limit is 2, the default of current Ubuntu AMIs. From another
 AWS account than the store's it also needs a bucket policy there.
 
-Without a gateway login, or a host ID, a store and a credential, the collector stays idle and says so in its log. A
-project can therefore take the template change before its host is set up.
+Without a gateway login, or a host ID, a store and a credential, the collector stays idle and says
+so in its log, so a project can take the template change before its host is set up. It looks every
+hour whether the EC2 instance has got a role by then.
 
 For a test, `RUN_ONCE=1` runs it once and exits, and `DRY_RUN=1` stops before the upload
 and leaves the archive in `/var/lib/rt-security-collector`.
@@ -93,11 +97,12 @@ update` or touch Docker's images; Syft reads images through the Docker API.
 
 `presign.py serve`, in the same image, signs the URLs. It runs next to the gateway, with the only
 credential that may write under `hosts/` of the store, and checks no password: the gateway does,
-and then names the login in `X-Gateway-Login`. Only the gateway may reach its port.
+and then names the login in `X-Gateway-Login`. Only the gateway may reach its port. It signs only
+names of archives from the last 12 hours, so a host whose clock is wrong cannot upload.
 
 ```yaml
   rt-security-signer:
-    image: ghcr.io/reef-technologies/rt-security-collector:1.1.0
+    image: ghcr.io/reef-technologies/rt-security-collector:1.1.1
     entrypoint: ["python3", "/usr/local/bin/presign.py", "serve"]
     init: true
     restart: unless-stopped

@@ -38,6 +38,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # deployment: the gateway's server groups are unique across tenants, and a move to another tenant adds a login.
 LOGIN = re.compile(r"[\w.-]{1,64}\|server_group=([\w.-]{1,128});env=([\w.-]{1,64})", re.ASCII)
 ARCHIVE = re.compile(r"\d{8}T\d{6}Z\.tar\.gz", re.ASCII)
+# The collector asks at the end of a run too, for the archive named at its start.
+OLDEST, NEWEST = datetime.timedelta(hours=-12), datetime.timedelta(hours=1)
 IMDS = "http://169.254.169.254/latest"
 
 
@@ -117,16 +119,28 @@ def host_of(login):
     return f"{match[1]}@{match[2]}" if match else None
 
 
+def is_current(name):
+    """Whether the archive's name has a time close to now: no host may overwrite old records or name future ones."""
+    if not ARCHIVE.fullmatch(name):
+        return False
+    try:
+        named = datetime.datetime.strptime(name, "%Y%m%dT%H%M%SZ.tar.gz").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return False
+    return OLDEST <= named - datetime.datetime.now(datetime.timezone.utc) <= NEWEST
+
+
 class Signer(BaseHTTPRequestHandler):
     def do_POST(self):
         host, name = host_of(self.headers.get("X-Gateway-Login")), self.path.rpartition("/")[2]
-        found = credential() if host and ARCHIVE.fullmatch(name) else None
+        valid = host and is_current(name)
+        found = credential() if valid else None
         if found:
             status, body = 200, presign(f"hosts/{host}/runs/{name}", *found[:3])
-        elif host and ARCHIVE.fullmatch(name):
+        elif valid:
             status, body = 503, "no credential for the store"
         else:
-            status, body = 400, "unknown form of login or archive name"
+            status, body = 400, "unknown form of login or archive name, or its time is not close to now"
         self.send_response(status)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(body)))
