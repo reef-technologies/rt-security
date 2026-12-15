@@ -186,6 +186,18 @@ class PolicyTest(PolicyTestCase):
         self.assertIn("| example | 5.1.2 | 0 | 2 | 1 | 5.1.6 (1 without a fix) |", summary)
         self.assertIn("Upgrade to at least 5.1.6. 1 of them has no fix yet.", stdout)
 
+    def test_upgrade_target_fixes_every_vulnerability_on_its_release_line(self):
+        # 2.0.4 is above 1.8.9, but the first one is fixed in 2.0.7 on that line.
+        grype = {"matches": [
+            match(vuln_id="GHSA-1", cve="CVE-2026-0001", version="1.8.2", versions=("1.8.9", "2.0.7")),
+            match(vuln_id="GHSA-2", cve="CVE-2026-0002", version="1.8.2", versions=("2.0.4",)),
+            match(name="other", vuln_id="GHSA-3", cve="CVE-2026-0003", version="4.2.1", versions=("4.2.16", "5.0.9")),
+            match(name="other", vuln_id="GHSA-4", cve="CVE-2026-0004", version="4.2.1", versions=("4.2.20", "5.0.12")),
+        ]}
+        _, _, summary = self.run_policy(grype)
+        self.assertIn("| example | 1.8.2 | 0 | 2 | 0 | 2.0.7 |", summary)
+        self.assertIn("| other | 4.2.1 | 0 | 2 | 0 | 4.2.20 |", summary)
+
     def test_upgrade_target_prefers_final_releases(self):
         grype = {"matches": [
             match(name="alpha", vuln_id="GHSA-1", cve="CVE-2026-0001", versions=("2.0.0rc1", "2.0.0")),
@@ -235,6 +247,13 @@ class PolicyTest(PolicyTestCase):
         self.assertIn("Possible secret", errors[0])
         self.assertIn("::warning title=More findings::3 more annotations were left out.", stdout)
         self.assertIn("- 12 vulnerabilities in 12 dependencies", summary)
+
+    def test_path_of_a_secret_in_a_merge_commit(self):
+        _, stdout, summary = self.run_policy({"matches": []}, leaks=[leak(path="b/settings.py")])
+        self.assertIn("::error file=settings.py,line=3,", stdout)
+        self.assertIn("| generic-api-key | settings.py | 3 |", summary)
+        # As gitleaks computes it, so that it works in .gitleaksignore.
+        self.assertIn(":b/settings.py:generic-api-key:3 |", summary)
 
     def test_secret_turns_red_without_printing_it(self):
         code, stdout, summary = self.run_policy({"matches": []}, leaks=[leak()])
