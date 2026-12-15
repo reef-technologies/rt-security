@@ -18,9 +18,11 @@ A reusable workflow for pull requests and pushes to the default branch:
    - a possible secret in the new commits.
 
 On a pull request a vulnerability turns the check red only if the pull request adds it.
-The check also scans the pull request's base commit, applying that commit's own `.vex/`,
+The check also scans the commit of the base branch that GitHub merged the pull request with, applying
+that commit's own `.vex/`,
 and lists the vulnerabilities it finds there as warnings: the pull request did not add them.
-Moving a package to another version that has the same vulnerability does not add it either.
+Moving a package to another version that has the same vulnerability does not add it either,
+and neither does another copy of it in a second lockfile.
 A push to the default branch counts every vulnerability, so the branch shows the state of the project.
 
 The check is advisory: it is not meant to be a required check and it does not gate deploys.
@@ -130,8 +132,12 @@ A file that is not valid JSON or not an OpenVEX document turns the check red.
 A statement about a package the check cannot see, such as a Debian package of the base image,
 shows "No match in this scan".
 
-The check does not read `.grype.yaml` or `.syft.yaml`: Grype and Syft run outside the repository, so the
-exceptions in `.vex/` are the only ones.
+The check does not read the repository's `.grype.yaml`, `.syft.yaml` or `.gitleaks.toml`, and `.gitattributes`
+hides no file from the secret scan. The exceptions in `.vex/` are the only ones for dependencies, and
+`.gitleaksignore` and `gitleaks:allow` the only ones for secrets.
+
+Call it on `pull_request`, not on `pull_request_target`: that event checks out the base branch, so the check
+refuses it.
 
 ### Versions
 
@@ -139,7 +145,11 @@ Callers reference the `v1` tag.
 It is moved to a new release only after that release has passed on a test repository.
 A caller that wants to review every change can reference a commit instead.
 
-- `v1.1.1`: Syft no longer reads the repository's `.syft.yaml`, which could hide dependencies from the check.
+- `v1.1.1`: files in the repository can no longer switch the check off: a `.syft.yaml`, a `.gitleaks.toml`,
+  a `.gitattributes`, or a Python module named like one that the policy imports. A pull request is compared
+  with the commit it was merged with, also when the base branch has moved on. Secrets added while resolving a
+  merge conflict are found. The suggested upgrade fixes every vulnerability on its release line. The check
+  refuses `pull_request_target`.
 - `v1.1.0`: on a pull request, only vulnerabilities that the pull request adds turn the check red.
 - `v1.0.0`: first release.
 

@@ -73,11 +73,17 @@ jobs:
           GRYPE_DB_CACHE_DIR: ${{ runner.temp }}/grype-db
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/advisory"
           base="$RUNNER_TEMP/advisory-base"
           mkdir -p "$out"
+          if [ "${EVENT_NAME:-}" = pull_request_target ]; then
+            echo "::error title=Event not supported::pull_request_target checks out the base branch," \
+              "not the pull request. Use pull_request."
+            exit 1
+          fi
           scan() {
             local directory prefix="$2"
             directory="$(cd "$1" && pwd)"
@@ -96,18 +102,22 @@ jobs:
           scan . ""
           # On a pull request the base commit is scanned too, so that the policy can
           # tell what the pull request adds from what the base branch already has.
-          case "${EVENT_NAME:-}" in
-            pull_request | pull_request_target)
-              if [ -n "${PR_BASE:-}" ] && git worktree add --detach "$base" "$PR_BASE" > /dev/null 2>&1; then
-                if ! scan "$base" base-; then
-                  rm -f "$out/base-sbom.json" "$out/base-grype.json"
-                  echo "::warning title=Base commit not scanned::Every vulnerability counts; see the log of this step."
-                fi
-              else
-                echo "::warning title=Base commit not checked out::Every vulnerability counts."
+          if [ "${EVENT_NAME:-}" = pull_request ]; then
+            # The checkout is GitHub's merge of the pull request into the base branch. The first
+            # parent is the base it was merged with; the base in the event can be older.
+            if [ -n "${PR_HEAD:-}" ] && [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$PR_HEAD" ]; then
+              PR_BASE="$(git rev-parse 'HEAD^1')"
+            fi
+            # Without credentials Git LFS could not download the files; their pointers are enough.
+            if [ -n "${PR_BASE:-}" ] && GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach "$base" "$PR_BASE"; then
+              if ! scan "$base" base-; then
+                rm -f "$out/base-sbom.json" "$out/base-grype.json"
+                echo "::warning title=Base commit not scanned::Every vulnerability counts; see the log of this step."
               fi
-              ;;
-          esac
+            else
+              echo "::warning title=Base commit not checked out::Every vulnerability counts; see the log of this step."
+            fi
+          fi
 
       - name: Scan new commits for secrets
         if: ${{ !cancelled() }}
@@ -126,22 +136,34 @@ jobs:
               && git cat-file -e "$1^{commit}" 2>/dev/null
           }
           case "$EVENT_NAME" in
-            pull_request | pull_request_target) base="$PR_BASE" head="$PR_HEAD" ;;
+            pull_request)
+              base="$PR_BASE" head="$PR_HEAD"
+              # The base that GitHub merged the pull request with, as in the dependency scan.
+              if [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$head" ]; then
+                base="$(git rev-parse 'HEAD^1')"
+              fi
+              ;;
             push) base="$PUSH_BEFORE" head="$PUSH_AFTER" ;;
             *) base="" head="" ;;
           esac
           if ! is_commit "$head"; then
             head="$(git rev-parse HEAD)"
           fi
+          # A merge commit shows only what its author changed while resolving conflicts.
           if is_commit "$base"; then
-            log_opts="--no-merges $base..$head"
+            log_opts="--remerge-diff $base..$head"
             echo "commits ${base:0:12}..${head:0:12}" > "$out/gitleaks-scope.txt"
           else
-            log_opts="--no-merges -1 $head"
+            head="$(git rev-list --no-merges -1 "$head")"
+            log_opts="-1 $head"
             echo "the last commit, ${head:0:12}" > "$out/gitleaks-scope.txt"
           fi
-          gitleaks git --log-opts="$log_opts" --redact --no-banner --exit-code 0 \
-            --report-format json --report-path "$out/gitleaks.json" .
+          # The repository must not be able to change the scan: --config replaces its .gitleaks.toml,
+          # and with the attributes of Git's empty tree no .gitattributes can turn a file's diff off.
+          printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/gitleaks.toml"
+          GIT_ATTR_SOURCE=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
+            gitleaks git --config "$RUNNER_TEMP/gitleaks.toml" --log-opts="$log_opts" --redact --no-banner \
+            --exit-code 0 --report-format json --report-path "$out/gitleaks.json" .
           if [ ! -f "$out/gitleaks.json" ]; then
             echo '[]' > "$out/gitleaks.json"
           fi
@@ -151,7 +173,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          python3 - "$RUNNER_TEMP/advisory" . "$RUNNER_TEMP/advisory-base" <<'POLICY'
+          # -I: without it Python would import a json.py or a re.py from the repository.
+          python3 -I - "$RUNNER_TEMP/advisory" . "$RUNNER_TEMP/advisory-base" <<'POLICY'
           """Turn the check red for a known exploited vulnerability, a critical or
           high vulnerability that has a fix, or a possible secret in new commits.
 
@@ -189,7 +212,7 @@ jobs:
               "component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
               "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist",
           }
-          PULL_REQUEST_EVENTS = {"pull_request", "pull_request_target"}
+          PULL_REQUEST_EVENTS = {"pull_request"}
           TODAY = datetime.now(timezone.utc).date()
 
 
@@ -295,22 +318,44 @@ jobs:
               return text + (" (" + ", ".join(aliases) + ")" if aliases else "")
 
 
+          def lowest(versions):
+              """The lowest version; a final release wins over a pre-release."""
+              return min([v for v in versions if version_key(v)[1]] or versions, key=version_key, default="")
+
+
+          def has_fix(finding, version):
+              """Whether the version has the fix, judged by the versions that brought it.
+
+              A vulnerability fixed in 1.8.9 and 2.0.7 is still in 2.0.4: that version is on the
+              release line of the fix above it, not of the one below it.
+              """
+              def shared(fix):
+                  pairs = zip(version_key(fix)[0], version_key(version)[0])
+                  return next((i for i, (a, b) in enumerate(pairs) if a != b), len(version_key(version)[0]))
+
+              below = [v for v in finding["fixed_in"] if version_key(v) <= version_key(version)]
+              above = [v for v in finding["fixed_in"] if version_key(v) > version_key(version)]
+              return bool(below) and (not above or shared(max(below, key=version_key))
+                                      >= shared(min(above, key=version_key)))
+
+
           def upgrade_target(findings, current):
               """Lowest version that fixes every finding, judged by the fix versions.
 
-              For each finding take its lowest fix above the current version, so
-              that a fix on the current release line wins over a newer line, and
-              a final release wins over a pre-release.
+              For each finding take its lowest fix above the current version, so that a fix on the
+              current release line wins over a newer line. The highest of them may be on a line
+              where another finding is fixed later; then go on to that fix.
               """
-              targets, unfixed = [], 0
-              for finding in findings:
-                  newer = [v for v in finding["fixed_in"] if version_key(v) > version_key(current)]
-                  if newer:
-                      finals = [v for v in newer if version_key(v)[1]]
-                      targets.append(min(finals or newer, key=version_key))
-                  else:
-                      unfixed += 1
-              return (max(targets, key=version_key) if targets else ""), unfixed
+              def newer(finding, version):
+                  return [v for v in finding["fixed_in"] if version_key(v) > version_key(version)]
+
+              fixable = [f for f in findings if newer(f, current)]
+              fixes = [lowest(newer(f, current)) for f in fixable]
+              target = ""
+              while fixes:
+                  target = max(fixes, key=version_key)
+                  fixes = [lowest(newer(f, target)) for f in fixable if not has_fix(f, target) and newer(f, target)]
+              return target, len(findings) - len(fixable)
 
 
           def text_field(mapping, key):

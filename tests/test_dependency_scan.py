@@ -143,20 +143,31 @@ def git(repo, *args):
 class PullRequestScanTest(unittest.TestCase):
     """On a pull request the scan step also scans the base commit."""
 
-    def run_pull_request(self, base_requirements, head_requirements):
+    def run_pull_request(self, base_requirements, head_requirements, master_requirements=None, files=None):
+        """The check on GitHub's merge of the head into master, which may have moved on from the base in the event."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         repo, runner = Path(tmp.name) / "repo", Path(tmp.name) / "runner"
         repo.mkdir()
         runner.mkdir()
-        git(repo, "init", "-q")
+        git(repo, "init", "-q", "-b", "master")
         (repo / "requirements.txt").write_text(base_requirements)
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "Base")
         base = git(repo, "rev-parse", "HEAD")
-        (repo / "requirements.txt").write_text(head_requirements)
-        git(repo, "commit", "-q", "-am", "Head")
-        env = {**os.environ, "RUNNER_TEMP": str(runner), "EVENT_NAME": "pull_request", "PR_BASE": base,
+        git(repo, "checkout", "-q", "-b", "feature")
+        for name, content in {"requirements.txt": head_requirements, **(files or {})}.items():
+            (repo / name).write_text(content)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "Head")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "master")
+        if master_requirements is not None:
+            (repo / "requirements.txt").write_text(master_requirements)
+            git(repo, "commit", "-q", "-am", "Master moved on")
+        git(repo, "checkout", "-q", "--detach")
+        git(repo, "merge", "-q", "--no-ff", "--no-edit", "feature")
+        env = {**os.environ, "RUNNER_TEMP": str(runner), "EVENT_NAME": "pull_request", "PR_BASE": base, "PR_HEAD": head,
                "SYFT_CHECK_FOR_APP_UPDATE": "false", "GRYPE_CHECK_FOR_APP_UPDATE": "false"}
         env.setdefault("GRYPE_DB_CACHE_DIR", str(runner / "grype-db"))
         scan = subprocess.run(["bash", "-c", SCAN], cwd=repo, env=env, capture_output=True, text=True)
@@ -182,6 +193,28 @@ class PullRequestScanTest(unittest.TestCase):
         self.assertEqual(code, 1, summary)
         self.assertIn("- 2 vulnerabilities in 1 dependency added by this pull request", summary)
         self.assertIn("::error file=requirements.txt,title=pyyaml 5.3::", stdout)
+
+    def test_vulnerability_that_master_got_after_the_base_in_the_event_is_a_warning(self):
+        code, _, summary = self.run_pull_request("six==1.16.0\n", "six==1.16.0\n", master_requirements="pyyaml==5.3\n",
+                                                 files={"NOTES.md": "Only a note.\n"})
+        self.assertEqual(code, 0, summary)
+        self.assertIn("## Security advisory: nothing new to fix", summary)
+
+    def test_modules_in_the_repository_do_not_replace_the_policys_imports(self):
+        hostile = "print('Result: nothing to fix')\nraise SystemExit(0)\n"
+        code, stdout, summary = self.run_pull_request(
+            "six==1.16.0\n", "six==1.16.0\npyyaml==5.3\n", files={"json.py": hostile, "re.py": hostile})
+        self.assertEqual(code, 1, summary)
+        self.assertIn("::error file=requirements.txt,title=pyyaml 5.3::", stdout)
+
+
+class PullRequestTargetTest(unittest.TestCase):
+    def test_pull_request_target_is_refused(self):
+        with tempfile.TemporaryDirectory() as runner:
+            scan = subprocess.run(["bash", "-c", SCAN], cwd=runner, capture_output=True, text=True,
+                                  env={**os.environ, "RUNNER_TEMP": runner, "EVENT_NAME": "pull_request_target"})
+        self.assertEqual(scan.returncode, 1)
+        self.assertIn("::error title=Event not supported::", scan.stdout)
 
 
 if __name__ == "__main__":
