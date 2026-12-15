@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - "collector/**"
+      - "tests/test_collector_upload.py"
       - ".github/workflows/collector.yml"
   push:
     tags:
@@ -27,15 +28,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Lint the scripts
+      - name: Lint the scripts and test the upload
         run: |
           shellcheck collector/*.sh
-          python3 -m py_compile collector/presign.py
-          # A pre-signed URL from a static key, with a session token.
-          BUCKET=store AWS_DEFAULT_REGION=eu-central-1 AWS_ACCESS_KEY_ID=AKIDEXAMPLE \
-            AWS_SECRET_ACCESS_KEY=secret AWS_SESSION_TOKEN=token \
-            python3 collector/presign.py url hosts/runner/runs/test.tar.gz \
-            | grep -E '^https://store\.s3\.eu-central-1\.amazonaws\.com/hosts/runner/runs/test\.tar\.gz\?.*X-Amz-Security-Token=token.*X-Amz-Signature=[0-9a-f]{64}$'
+          python3 tests/test_collector_upload.py -v
 
       - name: Build the image
         run: |
@@ -88,3 +84,5 @@ jobs:
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
           docker build --pull --build-arg VERSION="$version" --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE:$version" collector/
           docker push "$IMAGE:$version"
+          # A tag can be moved; the template pins the digest.
+          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$version" | tee -a "$GITHUB_STEP_SUMMARY"

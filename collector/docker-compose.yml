@@ -4,14 +4,16 @@
 # The values come from the environment or the env file (see README.md).
 services:
   rt-security-collector:
-    image: ghcr.io/reef-technologies/rt-security-collector:1.0.0
-    # One collector per host: a second project on the same host cannot start another one.
-    container_name: rt-security-collector
+    image: ghcr.io/reef-technologies/rt-security-collector:1.1.0
     init: true
     restart: unless-stopped
-    # On an EC2 instance whose role may write under hosts/<host-id>/ of the store, the access
-    # key may stay empty: the collector then uses the instance role.
     environment:
+      # Either the host's login on the monitoring gateway...
+      - GATEWAY_URL=${RT_SECURITY_GATEWAY_URL:-}
+      - GATEWAY_USER=${RT_SECURITY_GATEWAY_USER:-}
+      - GATEWAY_PASSWORD=${RT_SECURITY_GATEWAY_PASSWORD:-}
+      # ...or a credential of the store. On an EC2 instance whose role may write under
+      # hosts/<host-id>/ of the store, the access key may stay empty.
       - HOST_ID=${RT_SECURITY_HOST_ID:-}
       - BUCKET=${RT_SECURITY_BUCKET:-}
       - AWS_DEFAULT_REGION=${RT_SECURITY_REGION:-}
