@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # "@" is in neither part, so two logins never share a host ID.
-LOGIN = re.compile(r"[\w.-]+\|server_group=([\w.-]+);env=([\w.-]+)", re.ASCII)
+LOGIN = re.compile(r"[\w.-]{1,64}\|server_group=([\w.-]{1,128});env=([\w.-]{1,64})", re.ASCII)
 ARCHIVE = re.compile(r"\d{8}T\d{6}Z\.tar\.gz", re.ASCII)
 IMDS = "http://169.254.169.254/latest"
 
