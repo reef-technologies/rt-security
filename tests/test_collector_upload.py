@@ -1,4 +1,4 @@
-"""Tests of the collector's upload: presign.py, its signer for a gateway, and the list of uploaded SBOMs."""
+"""Tests of the collector's upload: presign.py, and its signer for a gateway."""
 
 import base64
 import os
@@ -113,23 +113,6 @@ class GatewayTest(unittest.TestCase):
         self.assertIn("GATEWAY_PASSWORD is not set", run("check", GATEWAY_URL="https://g", GATEWAY_USER=LOGIN).stderr)
         self.assertEqual(run("check", GATEWAY_URL="https://g", GATEWAY_USER=LOGIN, GATEWAY_PASSWORD="p").stdout,
                          f"https://g as {LOGIN}\n")
-
-
-class UploadedListTest(unittest.TestCase):
-    def test_each_destination_has_its_own_list(self):
-        script = (COLLECTOR / "collector.sh").read_text()
-        assignment = re.search(r'^STATE="\$WORK.*?\.tsv"$', script, re.MULTILINE | re.DOTALL)[0]
-
-        def state(**env):
-            return subprocess.run(["bash", "-euc", assignment + '\necho "$STATE"'], env={"PATH": os.environ["PATH"],
-                                  "WORK": "/w", **env}, capture_output=True, text=True, check=True).stdout
-
-        one = state(HOST_ID="a", BUCKET="b")
-        self.assertEqual(one, state(HOST_ID="a", BUCKET="b"))
-        others = [state(HOST_ID="renamed", BUCKET="b"), state(HOST_ID="a", BUCKET="new"),
-                  state(HOST_ID="a", GATEWAY_URL="https://g", GATEWAY_USER="a"),
-                  state(HOST_ID="a", BUCKET="b", AWS_DEFAULT_REGION="us-east-1")]
-        self.assertEqual(len({one, *others}), 5)
 
 
 if __name__ == "__main__":

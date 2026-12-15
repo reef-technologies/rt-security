@@ -27,6 +27,8 @@ images, args = json.loads(os.environ["FAKE_IMAGES"]), sys.argv[1:]
 gone = os.environ.get("FAKE_GONE", "")
 if args[0] == "ps":
     print("\\n".join(f"c{i}" for i in range(len(images))))
+elif args[0] == "info":
+    print("machine-1")
 elif args[0] == "version":
     print("client=1 server=1")
 elif args[0] == "inspect":
@@ -128,10 +130,17 @@ class CollectorRunTest(unittest.TestCase):
         self.assertEqual(len([name for name in files if name.startswith("images/")]), 3)
         self.assertEqual(len(files["images.jsonl"].splitlines()), 3)
         self.assertIn("apt-upgradable.txt", files)
+        self.assertIn("\nmachine=machine-1\n", files["facts.txt"])
         self.assertNotIn("errors.txt", {name for name, text in files.items() if text})
         # The next run does not scan them again.
         self.assertEqual(self.collect().returncode, 0)
         self.assertEqual(self.scanned(), [])
+        # Another archive name and signature are the same place; another store is not.
+        url = self.env["PUT_URL"]
+        self.collect(PUT_URL=url.replace("/archive?signature=x", "/archive-2?signature=y"))
+        self.assertEqual(self.scanned(), [])
+        self.collect(PUT_URL=url.replace("/archive", "/other-store/archive"))
+        self.assertEqual(len(self.scanned()), 3)
 
     def test_nothing_secret_leaves_the_host(self):
         self.assertEqual(self.collect(FAKE_BROKEN=IMAGES[1]).returncode, 0)

@@ -57,10 +57,6 @@ fi
 EPOCH="$(date -u +%s)"
 STAMP="$(date -u -d "@$EPOCH" +%Y%m%dT%H%M%SZ)"
 OUT="$WORK/run"
-# What was uploaded counts only for the place it went to: after a change of the store or of the
-# host's name there, the images' SBOMs are uploaded again.
-STATE="$WORK/uploaded-images-$(printf '%s\n' "$HOST_ID" "${GATEWAY_URL:-}" "${GATEWAY_USER:-}" "${BUCKET:-}" \
-  "${AWS_DEFAULT_REGION:-}" | sha256sum | cut -c1-16).tsv"
 NEW_IMAGES="$WORK/new-images.txt"
 # Syft unpacks images here. When it is killed it leaves them behind, so this script removes them.
 export TMPDIR="$WORK/tmp"
@@ -71,10 +67,15 @@ if ! flock -n 9; then
   exit 4
 fi
 # Ask before the work, not only after it: without an upload the SBOMs would be made in vain.
-if [ -z "$PUT_URL" ] && [ "$DRY_RUN" != "1" ] && ! python3 "$PRESIGN" url "$STAMP.tar.gz" > /dev/null; then
+destination="${PUT_URL:-dry-run}"
+if [ -z "$PUT_URL" ] && [ "$DRY_RUN" != "1" ] && ! destination="$(python3 "$PRESIGN" url "$STAMP.tar.gz")"; then
   echo "collector: no upload URL; README.md describes the configuration" >&2
   exit 3
 fi
+# What was uploaded counts only for the place it went to, the URL without the archive's name and the
+# signature: after a change of the store or of the host's name there, all SBOMs are uploaded again.
+destination="${destination%%\?*}"
+STATE="$WORK/uploaded-images-$(printf '%s' "${destination%/*}" | sha256sum | cut -c1-16).tsv"
 rm -rf "$OUT" "$TMPDIR" "$WORK"/*.tar.gz
 mkdir -p "$TMPDIR"
 mkdir -p "$OUT/images"
@@ -90,6 +91,8 @@ free_mb() { df -Pm "$TMPDIR" 2> /dev/null | awk 'NR==2 {print $4}'; }
 {
   echo "host_id=$HOST_ID"
   echo "collected_at=$(date -u -d "@$EPOCH" +%FT%TZ)"
+  # Docker's own ID of this machine: the central scan notices when two machines share a host ID.
+  echo "machine=$(docker info --format '{{.ID}}' 2> /dev/null || true)"
   echo "collector=rt-security $VERSION container"
   echo "kernel_running=$(uname -r)"
   echo "arch=$(uname -m)"

@@ -63,7 +63,8 @@ The collector uploads in one of two ways:
   host's prefix in the store: `rt|server_group=rt_rat;env=prod` writes under `hosts/rt_rat@prod/`.
   The tenant, here `rt`, is not part of it: a deployment that moves to another keeps its prefix.
   The host needs no new secret, no host ID and no AWS account that the store knows. Each host
-  needs a login of its own: two hosts with one login would overwrite each other's record.
+  needs a login of its own: two hosts with one login take turns under one host ID, and the central scan
+  lists it as failed.
 - **With a credential of the store,** for a host without such a login.
 
 | Compose variable | Collector variable | Value |
