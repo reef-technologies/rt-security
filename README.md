@@ -130,8 +130,8 @@ A file that is not valid JSON or not an OpenVEX document turns the check red.
 A statement about a package the check cannot see, such as a Debian package of the base image,
 shows "No match in this scan".
 
-The check does not read `.grype.yaml`: Grype runs outside the repository, so the exceptions in `.vex/`
-are the only ones.
+The check does not read `.grype.yaml` or `.syft.yaml`: Grype and Syft run outside the repository, so the
+exceptions in `.vex/` are the only ones.
 
 ### Versions
 
@@ -139,6 +139,7 @@ Callers reference the `v1` tag.
 It is moved to a new release only after that release has passed on a test repository.
 A caller that wants to review every change can reference a commit instead.
 
+- `v1.1.1`: Syft no longer reads the repository's `.syft.yaml`, which could hide dependencies from the check.
 - `v1.1.0`: on a pull request, only vulnerabilities that the pull request adds turn the check red.
 - `v1.0.0`: first release.
 

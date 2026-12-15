@@ -79,15 +79,19 @@ jobs:
           base="$RUNNER_TEMP/advisory-base"
           mkdir -p "$out"
           scan() {
-            local directory="$1" prefix="$2"
-            syft scan "dir:$directory" \
-              --exclude './.git/**' \
-              --exclude '**/node_modules/**' \
-              --exclude '**/.venv/**' \
-              --output "syft-json=$out/${prefix}sbom.json"
-            # Grype runs outside the repository so that a .grype.yaml there cannot
-            # change the scan. Exceptions come from .vex/ and the policy applies them.
-            (cd "$RUNNER_TEMP" && grype "sbom:$out/${prefix}sbom.json" --output json --file "$out/${prefix}grype.json")
+            local directory prefix="$2"
+            directory="$(cd "$1" && pwd)"
+            # Syft and Grype run outside the repository so that a .syft.yaml or a .grype.yaml
+            # there cannot change the scan. Exceptions come from .vex/ and the policy applies them.
+            (
+              cd "$RUNNER_TEMP"
+              syft scan "dir:$directory" \
+                --exclude './.git/**' \
+                --exclude '**/node_modules/**' \
+                --exclude '**/.venv/**' \
+                --output "syft-json=$out/${prefix}sbom.json"
+              grype "sbom:$out/${prefix}sbom.json" --output json --file "$out/${prefix}grype.json"
+            )
           }
           scan . ""
           # On a pull request the base commit is scanned too, so that the policy can
