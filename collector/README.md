@@ -9,6 +9,11 @@ host and uploads it to the SBOM store:
 - an SBOM of the host's package database;
 - an SBOM of every running image that it has not uploaded in the last 7 days.
 
+A container can run an image that Docker no longer has under the container's image ID. With Docker's
+containerd image store that happens after every build that changes nothing. The collector then finds
+the image through its tag, when the tag still has the same content. Otherwise there is no SBOM, and
+`timings.tsv` says `image-gone`.
+
 The SBOMs are Syft's JSON without the lists of files each package owns and without the image's
 configuration. On a host those lists are over 90 % of the SBOM. The configuration has the image's
 environment and build arguments, where a secret may be. Grype finds the same vulnerabilities
@@ -102,7 +107,7 @@ names of archives from the last 12 hours, so a host whose clock is wrong cannot 
 
 ```yaml
   rt-security-signer:
-    image: ghcr.io/reef-technologies/rt-security-collector:1.1.1
+    image: ghcr.io/reef-technologies/rt-security-collector:1.1.2
     entrypoint: ["python3", "/usr/local/bin/presign.py", "serve"]
     init: true
     restart: unless-stopped
