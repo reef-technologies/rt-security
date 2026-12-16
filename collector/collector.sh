@@ -91,7 +91,7 @@ free_mb() { df -Pm "$TMPDIR" 2> /dev/null | awk 'NR==2 {print $4}'; }
 {
   echo "host_id=$HOST_ID"
   echo "collected_at=$(date -u -d "@$EPOCH" +%FT%TZ)"
-  # Docker's own ID of this machine: the central scan notices when two machines share a host ID.
+  # Docker's own ID of this machine: the central scan tells the machines of one login apart by it.
   echo "machine=$(docker info --format '{{.ID}}' 2> /dev/null || true)"
   echo "collector=rt-security $VERSION container"
   echo "kernel_running=$(uname -r)"
@@ -173,18 +173,47 @@ docker ps -q | while read -r cid; do
     "$cid" 2>> "$OUT/errors.txt" || echo "container inspect failed: $cid" >> "$OUT/errors.txt"
 done > "$OUT/containers.jsonl"
 
-# A container can outlive its image when the image was removed or rebuilt under
-# the same tag; such images are listed as missing and cannot be scanned here.
+# image_row <image ID of the container> <image>
 # Of the image's environment only DEPLOY_SHA is read, which some deploys set to the deployed commit.
+image_row() {
+  docker image inspect --format \
+    '{"image_id":"'"$1"'","repo_tags":{{json .RepoTags}},"repo_digests":{{json .RepoDigests}},"created":{{json .Created}},"size":{{json .Size}},"labels":{{json (index .Config "Labels")}},"deploy_sha":"{{range (index .Config "Env")}}{{if eq (index (split . "=") 0) "DEPLOY_SHA"}}{{index (split . "=") 1}}{{end}}{{end}}"}' \
+    "$2" 2>> "$OUT/errors.txt"
+}
+
+# rebuilt_image <image ID of a container>
+# The present ID of an image that Docker no longer knows by the ID its container has. In Docker's
+# containerd image store the ID covers the provenance of the build, so a rebuild that changes
+# nothing gives the tag a new ID, and Compose leaves the container as it is. The manifest of the
+# platform stays the same, and both the container and the tag name it.
+rebuilt_image() {
+  local cid image ref manifest platform
+  for cid in $(docker ps -q); do
+    IFS='|' read -r image ref manifest platform < <(docker inspect --format \
+      '{{.Image}}|{{.Config.Image}}|{{with index . "ImageManifestDescriptor"}}{{.digest}}|{{.platform.os}}/{{.platform.architecture}}{{with index .platform "variant"}}/{{.}}{{end}}{{end}}' \
+      "$cid" 2> /dev/null) || continue
+    if [ "$image" = "$1" ] && [ -n "$manifest" ] \
+      && [ "$(docker image inspect --platform "$platform" --format '{{.Id}}' "$ref" 2> /dev/null)" = "$manifest" ]; then
+      docker image inspect --format '{{.Id}}' "$ref" 2> /dev/null && return
+    fi
+  done
+  return 1
+}
+
+# A container can outlive its image when the image was removed, or when its tag moved to one with
+# other content; such images are listed as missing and cannot be scanned here.
 IMAGE_IDS=""
+declare -A PRESENT_ID
 : > "$OUT/images-missing.txt"
 # From the list above, not from a second `docker ps`: a deploy in between would make them differ.
 mapfile -t used_images < <(sed -nE 's/^\{"name":"[^"]*","image_id":"([^"]+)".*/\1/p' "$OUT/containers.jsonl" | sort -u)
 for iid in "${used_images[@]}"; do
-  if docker image inspect --format \
-    '{"image_id":{{json .Id}},"repo_tags":{{json .RepoTags}},"repo_digests":{{json .RepoDigests}},"created":{{json .Created}},"size":{{json .Size}},"labels":{{json (index .Config "Labels")}},"deploy_sha":"{{range (index .Config "Env")}}{{if eq (index (split . "=") 0) "DEPLOY_SHA"}}{{index (split . "=") 1}}{{end}}{{end}}"}' \
-    "$iid" 2>> "$OUT/errors.txt"; then
+  present="$iid"
+  if row="$(image_row "$iid" "$present")" \
+    || { present="$(rebuilt_image "$iid")" && row="$(image_row "$iid" "$present")"; }; then
+    printf '%s\n' "$row"
     IMAGE_IDS="$IMAGE_IDS $iid"
+    PRESENT_ID[$iid]="$present"
   else
     echo "$iid" >> "$OUT/images-missing.txt"
   fi
@@ -192,6 +221,9 @@ done > "$OUT/images.jsonl"
 
 # --- SBOMs ------------------------------------------------------------------------
 printf 'what\tseconds\texit\tbytes\tmax_rss_mb\n' > "$OUT/timings.tsv"
+while read -r iid; do
+  printf 'image:%s\t0\timage-gone\t0\t\n' "${iid#sha256:}" >> "$OUT/timings.tsv"
+done < "$OUT/images-missing.txt"
 
 # reduce_sbom <SBOM>
 # Drops what the central scan does not need; Grype finds the same vulnerabilities without it:
@@ -259,7 +291,7 @@ for iid in $IMAGE_IDS; do
     printf '%s\t0\tuploaded-recently\t0\t\n' "image:$short" >> "$OUT/timings.tsv"
     continue
   fi
-  size=$(docker image inspect --format '{{.Size}}' "$iid" 2> /dev/null) || size=""
+  size=$(docker image inspect --format '{{.Size}}' "${PRESENT_ID[$iid]}" 2> /dev/null) || size=""
   if ! [[ "$size" =~ ^[0-9]+$ ]]; then
     # A deploy has removed it since the list was made.
     printf '%s\t0\timage-gone\t0\t\n' "image:$short" >> "$OUT/timings.tsv"
@@ -271,7 +303,7 @@ for iid in $IMAGE_IDS; do
     printf '%s\t0\tskipped-size-%sMB\t0\t\n' "image:$short" "$size_mb" >> "$OUT/timings.tsv"
     continue
   fi
-  if run_syft "image:$short" "$OUT/images/$short.syft.json" "docker:$iid" \
+  if run_syft "image:$short" "$OUT/images/$short.syft.json" "docker:${PRESENT_ID[$iid]}" \
     && [ -s "$OUT/images/$short.syft.json" ]; then
     echo "$iid" >> "$NEW_IMAGES"
   else

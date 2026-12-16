@@ -24,7 +24,7 @@ DOCKER = """#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 images, args = json.loads(os.environ["FAKE_IMAGES"]), sys.argv[1:]
-gone = os.environ.get("FAKE_GONE", "")
+gone, rebuilt = os.environ.get("FAKE_GONE", ""), os.environ.get("FAKE_REBUILT", "")
 if args[0] == "ps":
     print("\\n".join(f"c{i}" for i in range(len(images))))
 elif args[0] == "info":
@@ -33,14 +33,24 @@ elif args[0] == "version":
     print("client=1 server=1")
 elif args[0] == "inspect":
     i = int(args[-1][1:])
+    if "ImageManifestDescriptor" in args[2]:
+        print(f"{images[i]}|app-{i}|manifest-{i}|linux/amd64")
+        sys.exit()
     print(json.dumps({"name": f"/app-{i}", "image_id": images[i], "labels": None}, separators=(",", ":")))
+elif args[:2] == ["image", "inspect"] and args[-1] == rebuilt:
+    print()
+    sys.exit("No such image")
+elif args[:3] == ["image", "inspect", "--platform"]:
+    print(os.environ.get("FAKE_TAG_MANIFEST", args[-1].replace("app", "manifest")))
+elif args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
+    print("new-id-of-" + args[-1])
 elif args[:2] == ["image", "inspect"]:
     if args[3] == "{{.Size}}":
         if args[-1] == gone:
             sys.exit("No such image")
         print(50 * 1048576)
     else:
-        print(json.dumps({"image_id": args[-1]}))
+        print(json.dumps({"image_id": args[3].split('"')[3], "read_from": args[-1]}))
 """
 
 SYFT = """#!/usr/bin/env python3
@@ -161,6 +171,27 @@ class CollectorRunTest(unittest.TestCase):
         files = self.archive()
         self.assertEqual(len([name for name in files if name.startswith("images/")]), 2)
         self.assertIn(f"image:{'a' * 64}\t0\timage-gone", files["timings.tsv"])
+
+    def test_image_rebuilt_without_a_change(self):
+        # Docker knows it by another ID only, and its container runs on.
+        self.assertEqual(self.collect(FAKE_REBUILT=IMAGES[1]).returncode, 0)
+        self.assertIn("docker:new-id-of-app-1", self.scanned())
+        files = self.archive()
+        # The record keeps the ID that the container has.
+        self.assertIn(f"images/{'b' * 64}.syft.json", files)
+        self.assertIn({"image_id": IMAGES[1], "read_from": "new-id-of-app-1"},
+                      [json.loads(line) for line in files["images.jsonl"].splitlines()])
+        self.assertEqual(files["images-missing.txt"], "")
+        self.assertEqual(self.collect(FAKE_REBUILT=IMAGES[1]).returncode, 0)
+        self.assertEqual(self.scanned(), [])
+
+    def test_tag_with_other_content_does_not_speak_for_the_container(self):
+        self.assertEqual(self.collect(FAKE_REBUILT=IMAGES[1], FAKE_TAG_MANIFEST="other").returncode, 0)
+        files = self.archive()
+        self.assertEqual(len(self.scanned()), 2)
+        self.assertNotIn(f"images/{'b' * 64}.syft.json", files)
+        self.assertEqual(files["images-missing.txt"], IMAGES[1] + "\n")
+        self.assertIn(f"image:{'b' * 64}\t0\timage-gone", files["timings.tsv"])
 
     def test_killed_syft_leaves_nothing_behind(self):
         self.assertEqual(self.collect(FAKE_KILLED=IMAGES[0]).returncode, 0)

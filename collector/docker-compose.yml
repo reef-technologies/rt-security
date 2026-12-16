@@ -4,7 +4,7 @@
 # The values come from the environment or the env file (see README.md).
 services:
   rt-security-collector:
-    image: ghcr.io/reef-technologies/rt-security-collector:1.1.1
+    image: ghcr.io/reef-technologies/rt-security-collector:1.1.2
     init: true
     restart: unless-stopped
     environment:
