@@ -416,24 +416,32 @@ jobs:
                   return None
 
 
+          def component_purl(component):
+              """The package URL of a product or a subcomponent, or None."""
+              identifiers = component.get("identifiers")
+              identifiers = identifiers if isinstance(identifiers, dict) else {}
+              return next((purl for purl in (component.get("@id"), identifiers.get("purl")) if parse_purl(purl)), None)
+
+
           def product_purls(statement):
-              """Package URLs a statement covers: each product's, or its subcomponents' when it lists any."""
-              purls = []
+              """What a statement covers: pairs of an image, or None for everywhere, and a package URL in it.
+
+              The package is each product, or its subcomponents when it lists any. A product that is an
+              image (pkg:oci/...) limits its subcomponents to that image.
+              """
+              covered = []
               products = statement.get("products")
               for product in products if isinstance(products, list) else []:
                   if not isinstance(product, dict):
                       continue
                   components = product.get("subcomponents") or [product]
+                  own = component_purl(product)
+                  image = own if product.get("subcomponents") and own and parse_purl(own)[0] == "oci" else None
                   for component in components if isinstance(components, list) else []:
-                      if not isinstance(component, dict):
-                          continue
-                      identifiers = component.get("identifiers")
-                      identifiers = identifiers if isinstance(identifiers, dict) else {}
-                      for candidate in (component.get("@id"), identifiers.get("purl")):
-                          if parse_purl(candidate):
-                              purls.append(candidate)
-                              break
-              return purls
+                      purl = component_purl(component) if isinstance(component, dict) else None
+                      if purl:
+                          covered.append((image, purl))
+              return covered
 
 
           def statement_ids(statement):
@@ -486,9 +494,11 @@ jobs:
               status = statement.get("status")
               written = next(filter(None, (parse_date(source.get(key)) for source in (statement, document)
                                            for key in ("last_updated", "timestamp"))), None)
+              products = product_purls(statement)
               record = {
                   "file": path, "name": name if isinstance(name, str) and name else "(no name)",
-                  "ids": statement_ids(statement), "purls": product_purls(statement), "status": status,
+                  "ids": statement_ids(statement), "products": products, "purls": [purl for _, purl in products],
+                  "status": status,
                   "reason": "", "expires": statement.get("expires"), "written": written,
                   "problem": None, "warn": True, "matched": 0, "hidden": 0,
               }
@@ -538,8 +548,16 @@ jobs:
 
 
           def covers(exception, finding):
+              """Whether a statement is about a finding.
+
+              finding["images"] holds the package URLs (pkg:oci/...) of the image that has the package. Only
+              the central scan of running hosts sets it: a lockfile is in no image, so a statement limited to
+              an image covers nothing in this check.
+              """
               return bool(exception["ids"] & finding["ids"]) and any(
-                  purl_covers(wanted, actual) for wanted in exception["purls"] for actual in finding["purls"])
+                  purl_covers(wanted, actual) and (image is None or any(purl_covers(image, name)
+                                                                        for name in finding.get("images", ())))
+                  for image, wanted in exception["products"] for actual in finding["purls"])
 
 
           def exception_result(exception):
