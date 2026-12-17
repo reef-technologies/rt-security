@@ -72,7 +72,7 @@ add `reef-technologies/rt-security/.github/workflows/advisory.yml@*` to the allo
 Exceptions live in the repository, as [OpenVEX](https://github.com/openvex/spec) documents:
 any `*.json` file under `.vex/`, subdirectories included.
 They are reviewed in pull requests like any other change.
-Later, the central scan of running hosts will apply the same files to the images built from the repository.
+The central scan of running hosts applies the same files to the images of the project.
 
 Each statement needs:
 
@@ -80,6 +80,10 @@ Each statement needs:
   reported under the other; `aliases` may list more identifiers.
 - `products`: the package URL of the affected package, as shown in the Package URL column of the job summary.
   A package URL without a version, such as `pkg:pypi/pyyaml`, covers every version.
+  A package that counts only in one image is a subcomponent of that image:
+  `{"@id": "pkg:oci/postgres?repository_url=docker.io/library/postgres", "subcomponents": [{"@id": "pkg:golang/stdlib@1.24.6"}]}`.
+  Such a statement covers the package in running containers of that image. It hides nothing in this check, whose
+  lockfiles belong to no image.
 - `status`, with the reason that status requires:
 
   | Status | When | Reason |

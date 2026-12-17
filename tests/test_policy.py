@@ -467,6 +467,36 @@ class ExceptionTest(PolicyTestCase):
         code, _, _ = self.run_policy({"matches": [match()]}, vex=vex)
         self.assertEqual(code, 0)
 
+    def test_statement_about_one_image(self):
+        policy = {"__name__": "advisory_policy"}
+        exec(compile(POLICY, "advisory_policy", "exec"), policy)
+        product = {"@id": "pkg:oci/postgres?repository_url=docker.io/library/postgres",
+                   "subcomponents": [{"@id": "pkg:golang/stdlib@1.24.6"}]}
+        about_image = policy["read_statement"](statement(products=[product]), document(), "gosu.json")
+        everywhere = policy["read_statement"](statement(purl="pkg:golang/stdlib@1.24.6"), document(), "gosu.json")
+        self.assertEqual((about_image["problem"], everywhere["problem"]), (None, None))
+        self.assertEqual(about_image["purls"], ["pkg:golang/stdlib@1.24.6"])
+
+        def covered(record, *images):
+            finding = {"ids": {"CVE-2026-0001"}, "purls": {"pkg:golang/stdlib@1.24.6"}, "images": set(images)}
+            return policy["covers"](record, finding)
+
+        postgres = "pkg:oci/postgres@sha256%3Aabc?repository_url=docker.io/library/postgres&tag=17"
+        self.assertTrue(covered(about_image, postgres))
+        self.assertTrue(covered(about_image, "pkg:oci/app", postgres))
+        for other in ("pkg:oci/alloy?repository_url=docker.io/grafana/alloy&tag=v1",
+                      "pkg:oci/postgres?repository_url=ghcr.io/acme/postgres", "pkg:oci/postgres"):
+            self.assertFalse(covered(about_image, other), other)
+        self.assertFalse(covered(about_image))
+        self.assertTrue(covered(everywhere, postgres) and covered(everywhere))
+
+    def test_statement_about_one_image_hides_nothing_in_a_lockfile(self):
+        product = {"@id": "pkg:oci/postgres", "subcomponents": [{"@id": "pkg:pypi/example@1.0.0"}]}
+        vex = {"example.json": document(statement(products=[product]))}
+        code, _, summary = self.run_policy({"matches": [match()]}, vex=vex)
+        self.assertEqual(code, 1)
+        self.assertIn("No match in this scan", summary)
+
     def test_products_must_be_package_urls(self):
         vex = {"example.json": document(statement(products=[{"@id": "https://example.org/product"}]))}
         code, _, summary = self.run_policy({"matches": [match()]}, vex=vex)

@@ -67,9 +67,9 @@ The collector uploads in one of two ways:
   answers with a URL that is valid for 15 minutes and for one archive, and the login decides the
   host's prefix in the store: `rt|server_group=rt_rat;env=prod` writes under `hosts/rt_rat@prod/`.
   The tenant, here `rt`, is not part of it: a deployment that moves to another keeps its prefix.
-  The host needs no new secret, no host ID and no AWS account that the store knows. Each host
-  needs a login of its own: two hosts with one login take turns under one host ID, and the central scan
-  lists it as failed.
+  The host needs no new secret, no host ID and no AWS account that the store knows. The machines of
+  one server group and environment can share a login: the central scan tells them apart by the ID of
+  their Docker. Production and staging each need one of their own, or they count as one host.
 - **With a credential of the store,** for a host without such a login.
 
 | Compose variable | Collector variable | Value |
