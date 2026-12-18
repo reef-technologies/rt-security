@@ -17,6 +17,9 @@
 # Exceptions are OpenVEX statements in the caller's .vex/ directory, with an
 # expires date of our own; README.md describes them.
 #
+# With the input compose-file the same job scans the images of that Compose
+# file instead, those it builds and those it pulls, with the same policy.
+#
 # The policy step is embedded below rather than kept in a separate file: a
 # called workflow cannot reliably check out its own repository at the version
 # the caller referenced. The tests in tests/ extract the steps and run them.
@@ -24,15 +27,29 @@ name: Security advisory
 
 on:
   workflow_call:
+    inputs:
+      compose-file:
+        description: >-
+          Scan the images of this Compose file instead of the lockfiles and the new commits: those it
+          builds and those it pulls. Empty for the check of lockfiles and secrets.
+        type: string
+        default: ""
+      setup:
+        description: >-
+          With compose-file: a command that makes the checkout ready for Compose, such as one that
+          writes the .env file it reads. It runs in the root of the repository.
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
   scan:
-    name: Dependencies and secrets
+    name: ${{ inputs.compose-file != '' && 'Images' || 'Dependencies and secrets' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Images are built and scanned twice on a pull request.
+    timeout-minutes: ${{ inputs.compose-file != '' && 45 || 20 }}
     env:
       SYFT_VERSION: "1.57.2"
       SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
@@ -69,6 +86,7 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: Scan dependencies
+        if: ${{ inputs.compose-file == '' }}
         env:
           GRYPE_DB_CACHE_DIR: ${{ runner.temp }}/grype-db
           EVENT_NAME: ${{ github.event_name }}
@@ -119,8 +137,123 @@ jobs:
             fi
           fi
 
+      - name: Scan images
+        if: ${{ inputs.compose-file != '' }}
+        env:
+          GRYPE_DB_CACHE_DIR: ${{ runner.temp }}/grype-db
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          COMPOSE_FILE_PATH: ${{ inputs.compose-file }}
+          SETUP: ${{ inputs.setup }}
+          # One project name for the pull request and its base, so that an image without a name of its
+          # own is called the same in both.
+          COMPOSE_PROJECT_NAME: advisory
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/advisory"
+          base="$RUNNER_TEMP/advisory-base"
+          mkdir -p "$out"
+          if [ "${EVENT_NAME:-}" = pull_request_target ]; then
+            echo "::error title=Event not supported::pull_request_target checks out the base branch," \
+              "not the pull request. Use pull_request."
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/advisory-images.py" <<'IMAGES'
+          """Scan every image of a Compose file with Syft and Grype.
+
+          Usage: advisory-images.py CONFIG ROOT COMPOSE_FILE OUT PREFIX
+
+          CONFIG is the output of `docker compose config --format json`. The images are built or pulled
+          already. Writes OUT/PREFIXimages.json, which lists them with the files of their scans.
+          """
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          config, root, compose_file, out, prefix = sys.argv[1:6]
+          config, root, out = json.loads(Path(config).read_text()), Path(root).resolve(), Path(out)
+          project = config.get("name") or "advisory"
+          images = {}
+
+
+          def tracked(path, otherwise):
+              """A file as the repository has it, so that an annotation lands on it: the setup may have made a symlink."""
+              path = Path(root, path).resolve()
+              return str(path.relative_to(root)) if path.is_file() and path.is_relative_to(root) else otherwise
+
+
+          compose_file = tracked(compose_file, compose_file)
+          # Services with a build come first: others that run the same image only use it.
+          for name, service in sorted((config.get("services") or {}).items(), key=lambda item: ("build" not in item[1], item[0])):
+              build = service.get("build")
+              source = compose_file
+              if build:
+                  source = tracked(Path(build.get("context") or root, build.get("dockerfile") or "Dockerfile"), source)
+              image = images.setdefault(service.get("image") or f"{project}-{name}",
+                                        {"source": source, "built": bool(build), "services": []})
+              image["services"].append(name)
+          index = []
+          # Syft and Grype run outside the repository so that a .syft.yaml or a .grype.yaml there
+          # cannot change the scan.
+          work = os.environ.get("RUNNER_TEMP") or str(out)
+          for number, (name, image) in enumerate(sorted(images.items()), 1):
+              sbom, grype = f"{prefix}image-{number}.sbom.json", f"{prefix}image-{number}.grype.json"
+              print(f"::group::{name}", flush=True)
+              subprocess.run(["syft", "scan", f"docker:{name}", "--output", f"syft-json={out / sbom}"], cwd=work, check=True)
+              subprocess.run(["grype", f"sbom:{out / sbom}", "--output", "json", "--file", str(out / grype)],
+                             cwd=work, check=True)
+              print("::endgroup::", flush=True)
+              inspected = json.loads(subprocess.run(["docker", "image", "inspect", name], capture_output=True, text=True,
+                                                    check=True).stdout)[0]
+              packages = len(json.loads((out / sbom).read_text()).get("artifacts", []))
+              # The SBOM of an image has tens of megabytes; the policy needs only what Grype found.
+              (out / sbom).unlink()
+              index.append(image | {"name": name, "grype": grype, "packages": packages,
+                                    "repo_tags": inspected.get("RepoTags") or [],
+                                    "repo_digests": inspected.get("RepoDigests") or []})
+          (out / f"{prefix}images.json").write_text(json.dumps(index, indent=1) + "\n")
+          IMAGES
+          # Every command names its own failure: for the base commit this function runs as the
+          # condition of an if, where `set -e` does not stop it.
+          scan() {
+            local directory prefix="$2"
+            directory="$(cd "$1" && pwd)" || return 1
+            (
+              cd "$directory" || exit 1
+              if [ -n "${SETUP:-}" ]; then
+                sh -c "$SETUP" || exit 1
+              fi
+              docker compose -f "$COMPOSE_FILE_PATH" build --pull || exit 1
+              docker compose -f "$COMPOSE_FILE_PATH" pull --ignore-buildable --quiet || exit 1
+              docker compose -f "$COMPOSE_FILE_PATH" config --format json > "$out/${prefix}compose.json" || exit 1
+            ) || return 1
+            # -I: without it Python would import a json.py from the repository.
+            python3 -I "$RUNNER_TEMP/advisory-images.py" "$out/${prefix}compose.json" "$directory" "$COMPOSE_FILE_PATH" \
+              "$out" "$prefix"
+          }
+          scan . ""
+          # On a pull request the images of the base commit are scanned too, so that the policy can tell
+          # what the pull request adds from what the base branch already has. A build of the base uses
+          # the layers of the first build, and may take the names of its images: they are scanned already.
+          if [ "${EVENT_NAME:-}" = pull_request ]; then
+            if [ -n "${PR_HEAD:-}" ] && [ "$(git rev-parse -q --verify 'HEAD^2' || true)" = "$PR_HEAD" ]; then
+              PR_BASE="$(git rev-parse 'HEAD^1')"
+            fi
+            if [ -n "${PR_BASE:-}" ] && GIT_LFS_SKIP_SMUDGE=1 git worktree add --detach "$base" "$PR_BASE"; then
+              if ! scan "$base" base-; then
+                rm -f "$out/base-images.json"
+                echo "::warning title=Base commit not scanned::Every vulnerability counts; see the log of this step."
+              fi
+            else
+              echo "::warning title=Base commit not checked out::Every vulnerability counts; see the log of this step."
+            fi
+          fi
+
       - name: Scan new commits for secrets
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.compose-file == '' }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -172,6 +305,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           EVENT_NAME: ${{ github.event_name }}
+          SCANNED: ${{ inputs.compose-file != '' && 'images' || 'dependencies' }}
         run: |
           # -I: without it Python would import a json.py or a re.py from the repository.
           python3 -I - "$RUNNER_TEMP/advisory" . "$RUNNER_TEMP/advisory-base" <<'POLICY'
@@ -194,7 +328,7 @@ jobs:
           import sys
           from datetime import date, datetime, timedelta, timezone
           from pathlib import Path
-          from urllib.parse import unquote
+          from urllib.parse import quote, unquote
 
           FAILING_SEVERITIES = {"Critical", "High"}
           SEVERITIES = ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"]
@@ -213,6 +347,8 @@ jobs:
               "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist",
           }
           PULL_REQUEST_EVENTS = {"pull_request"}
+          # Images of a Compose file are scanned instead of lockfiles and commits.
+          IMAGES = os.environ.get("SCANNED", "") == "images"
           TODAY = datetime.now(timezone.utc).date()
 
 
@@ -605,18 +741,94 @@ jobs:
               return [f for f in merge_matches(grype.get("matches", [])) if f["key"] not in ignored], ignored
 
 
+          def image_purls(image):
+              """The package URLs (pkg:oci/...) of an image that came from a registry, one per digest and tag.
+
+              For exceptions that are limited to an image. They go by the digest in the registry, as anyone
+              can give an image of their own the name of another. An image built here has none.
+              """
+              def named(reference):
+                  """The repository with its registry, and the tag."""
+                  # Google's mirror of Docker Hub has the same images.
+                  head, _, last = reference.removeprefix("mirror.gcr.io/").rpartition("/")
+                  last, _, tag = last.partition(":")
+                  registry, _, path = f"{head}/{last}".lstrip("/").partition("/")
+                  if not path or not (set(".:") & set(registry) or registry == "localhost"):
+                      registry, path = "docker.io", f"{registry}/{path}" if path else f"library/{registry}"
+                  return f"{registry}/{path}", tag
+
+              tags = [named(tag) for tag in image.get("repo_tags") or []]
+              purls = set()
+              for reference in image.get("repo_digests") or []:
+                  repository, _, digest = reference.partition("@")
+                  repository = named(repository)[0]
+                  purl = f"pkg:oci/{repository.rpartition('/')[2]}@{quote(digest, safe='')}?repository_url={repository}"
+                  purls |= {purl} | {f"{purl}&tag={tag}" for name, tag in tags if name == repository}
+              return purls
+
+
+          def image_repository(name):
+              """An image without its tag and digest: what stays the same when its version is bumped."""
+              name = name.split("@")[0]
+              head, slash, last = name.rpartition("/")
+              return head + slash + last.split(":")[0]
+
+
+          def load_images(directory, prefix=""):
+              """The images of a scan with what Grype found in each, or None when the scan did not finish."""
+              images = load(directory, f"{prefix}images.json")
+              if images is None:
+                  return None
+              for image in images:
+                  image["scan"] = load(directory, image["grype"])
+                  if image["scan"] is None:
+                      return None
+              return images
+
+
+          def image_findings(images):
+              """The findings of every image, and the keys that Grype's built-in rules ignore.
+
+              The same package is a finding in each image that has it: an exception can be limited to one
+              image, and a pull request can add a vulnerability to one image that another already has.
+              """
+              findings, ignored = [], set()
+              for image in images:
+                  found, skipped = scan_findings(image["scan"])
+                  for finding in found:
+                      finding["images"] = set() if image["built"] else image_purls(image)
+                      finding["paths"] = {image["source"]}
+                      finding["places"] = {image["name"]}
+                      finding["place"] = image_repository(image["name"])
+                  findings += found
+                  ignored |= skipped
+              return findings, ignored
+
+
+          def merge_places(findings):
+              """One finding per package, version and vulnerability, with every image that has it."""
+              merged = {}
+              for finding in findings:
+                  # A copy: the same finding is in the lists of what a pull request adds and of all findings.
+                  known = merged.setdefault(finding["key"], dict(finding))
+                  for name in ("paths", "places", "purls", "ids", "fixed_in"):
+                      if name in finding:
+                          known[name] = known[name] | finding[name]
+              return list(merged.values())
+
+
           def vulnerability_key(finding):
-              """The package and the vulnerability, without the version.
+              """The package and the vulnerability, without the version, and the image when images are scanned.
 
               A pull request that moves a package to another version with the same
-              vulnerability does not add that vulnerability.
+              vulnerability does not add that vulnerability. Neither does one that moves an
+              image to another tag.
               """
-              return finding["package"].lower(), finding["key"][2]
+              return finding.get("place", ""), finding["package"].lower(), finding["key"][2]
 
 
-          def failing_keys(grype, root):
+          def failing_keys(findings, root):
               """Keys of the vulnerabilities that turn a scan red, after the exceptions in root/.vex/."""
-              findings, _ = scan_findings(grype)
               exceptions, _ = read_exceptions(root) if root and Path(root).is_dir() else ([], [])
               return {vulnerability_key(f) for f in apply_exceptions(findings, exceptions) if is_failing(f)}
 
@@ -632,7 +844,8 @@ jobs:
 
           def count_text(findings, dependencies):
               return (plural(len(findings), "vulnerability", "vulnerabilities") + " in "
-                      + plural(len(dependencies), "dependency", "dependencies"))
+                      + (plural(len(dependencies), "package", "packages") if IMAGES
+                         else plural(len(dependencies), "dependency", "dependencies")))
 
 
           def dependency_section(failing, details_label, existing=False):
@@ -652,9 +865,11 @@ jobs:
                   if target and unfixed:
                       upgrade += f" ({unfixed} without a fix)"
                   paths = sorted(set().union(*(f["paths"] for f in items)))
+                  # Images are named in the table; the annotations go to the files that bring them in.
+                  places = sorted(set().union(*(f.get("places", ()) for f in items))) or paths
                   body.append(row([package, version, sum(f["severity"] == "Critical" for f in items),
                                    sum(f["severity"] == "High" for f in items), known_exploited, upgrade,
-                                   ", ".join(f"`{p}`" for p in paths)]))
+                                   ", ".join(f"`{p}`" for p in places)]))
                   parts = [f"{sum(f['severity'] == s for f in items)} {s.lower()}"
                            for s in SEVERITIES if any(f["severity"] == s for f in items)]
                   message = plural(len(items), "vulnerability", "vulnerabilities") + " (" + ", ".join(parts) + ")"
@@ -663,6 +878,8 @@ jobs:
                   message += f". Upgrade to at least {target}." if target else ". No fix yet."
                   if target and unfixed:
                       message += f" {unfixed} of them {'has' if unfixed == 1 else 'have'} no fix yet."
+                  if IMAGES:
+                      message += f" In {', '.join(places)}."
                   if existing:
                       message += " The base branch already has it, so it does not turn this pull request red."
                   for path in paths:
@@ -690,34 +907,52 @@ jobs:
               backlog = []
               head_notes = []
               existing = []
-              body = ["### Dependencies", ""]
+              kind = "image" if IMAGES else "dependency"
+              body = ["### Images" if IMAGES else "### Dependencies", ""]
 
               sbom, grype = load(out, "sbom.json"), load(out, "grype.json")
-              if sbom is None or grype is None:
-                  problems.append("the dependency scan did not finish; see the log")
-                  body.append("The dependency scan did not finish; see the log of the earlier steps.")
+              images = load_images(out) if IMAGES else None
+              if images is None if IMAGES else sbom is None or grype is None:
+                  problems.append(f"the {kind} scan did not finish; see the log")
+                  body.append(f"The {kind} scan did not finish; see the log of the earlier steps.")
               else:
-                  artifacts = sbom.get("artifacts", [])
-                  sources = sorted({loc["path"].lstrip("/") for a in artifacts for loc in a.get("locations", [])})
-                  if sources:
-                      body.append(plural(len(artifacts), "package", "packages") + " from "
-                                  + ", ".join(f"`{source}`" for source in sources) + ".")
+                  if IMAGES:
+                      if images:
+                          body.append(plural(sum(image["packages"] for image in images), "package", "packages") + " in "
+                                      + ", ".join(f"`{image['name']}`" + (f" (built from `{image['source']}`)" * image["built"])
+                                                  for image in images) + ".")
+                      else:
+                          body.append("The Compose file names no image.")
+                      findings, ignored = image_findings(images)
+                      grype = images[0]["scan"] if images else {}
                   else:
-                      body.append("No lockfile or dependency manifest was found.")
-
-                  findings, ignored = scan_findings(grype)
+                      artifacts = sbom.get("artifacts", [])
+                      sources = sorted({loc["path"].lstrip("/") for a in artifacts for loc in a.get("locations", [])})
+                      if sources:
+                          body.append(plural(len(artifacts), "package", "packages") + " from "
+                                      + ", ".join(f"`{source}`" for source in sources) + ".")
+                      else:
+                          body.append("No lockfile or dependency manifest was found.")
+                      findings, ignored = scan_findings(grype)
                   exceptions, broken = read_exceptions(root)
                   findings = apply_exceptions(findings, exceptions)
                   failing = [f for f in findings if is_failing(f)]
                   baseline = None
                   if pull_request:
-                      base_grype = load(out, "base-grype.json")
-                      if base_grype is None:
+                      if IMAGES:
+                          base_images = load_images(out, "base-")
+                          base_findings = None if base_images is None else image_findings(base_images)[0]
+                      else:
+                          base_grype = load(out, "base-grype.json")
+                          base_findings = None if base_grype is None else scan_findings(base_grype)[0]
+                      if base_findings is None:
                           head_notes.append("The base commit could not be scanned, so every vulnerability counts.")
                       else:
-                          baseline = failing_keys(base_grype, base_root)
-                  added = [f for f in failing if baseline is None or vulnerability_key(f) not in baseline]
-                  existing = [f for f in failing if baseline is not None and vulnerability_key(f) in baseline]
+                          baseline = failing_keys(base_findings, base_root)
+                  # With images, one finding is in one image until here: what a pull request adds is told for each.
+                  added = merge_places([f for f in failing if baseline is None or vulnerability_key(f) not in baseline])
+                  existing = merge_places([f for f in failing if baseline is not None and vulnerability_key(f) in baseline])
+                  findings = merge_places(findings)
                   if added:
                       ordered, lines, found = dependency_section(
                           added, "All " + plural(len(added), "vulnerability", "vulnerabilities"))
@@ -799,31 +1034,32 @@ jobs:
                   if built:
                       body += ["", f"Vulnerability database built {built}."]
 
-              body += ["", "### Secrets in new commits", ""]
-              leaks = load(out, "gitleaks.json")
-              try:
-                  scope = (out / "gitleaks-scope.txt").read_text().strip()
-              except OSError:
-                  scope = "the new commits"
-              if leaks is None:
-                  problems.append("the secret scan did not finish; see the log")
-                  body.append("The secret scan did not finish; see the log of the earlier steps.")
-              elif leaks:
-                  problems.append(plural(len(leaks), "possible secret", "possible secrets") + " in new commits")
-                  body += [f"gitleaks scanned {scope}. Treat a real secret as leaked: rotate it first, then remove it.",
-                           "", "| Rule | File | Line | Commit | Fingerprint for `.gitleaksignore` |", "|---|---|---|---|---|"]
-                  for leak in leaks:
-                      path = leak.get("File", "")
-                      # For a file with a merge conflict, gitleaks keeps the "b/" of git's diff in the path.
-                      if path.startswith("b/") and not Path(root, path).exists():
-                          path = path[2:]
-                      body.append(row([leak.get("RuleID", ""), path, leak.get("StartLine", ""),
-                                       str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]))
-                      notes.append((SECRET_PRIORITY, annotation(
-                          path, f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
-                          "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))))
-              else:
-                  body.append(f"No secrets found in {scope}.")
+              if not IMAGES:
+                  body += ["", "### Secrets in new commits", ""]
+                  leaks = load(out, "gitleaks.json")
+                  try:
+                      scope = (out / "gitleaks-scope.txt").read_text().strip()
+                  except OSError:
+                      scope = "the new commits"
+                  if leaks is None:
+                      problems.append("the secret scan did not finish; see the log")
+                      body.append("The secret scan did not finish; see the log of the earlier steps.")
+                  elif leaks:
+                      problems.append(plural(len(leaks), "possible secret", "possible secrets") + " in new commits")
+                      body += [f"gitleaks scanned {scope}. Treat a real secret as leaked: rotate it first, then remove it.",
+                               "", "| Rule | File | Line | Commit | Fingerprint for `.gitleaksignore` |", "|---|---|---|---|---|"]
+                      for leak in leaks:
+                          path = leak.get("File", "")
+                          # For a file with a merge conflict, gitleaks keeps the "b/" of git's diff in the path.
+                          if path.startswith("b/") and not Path(root, path).exists():
+                              path = path[2:]
+                          body.append(row([leak.get("RuleID", ""), path, leak.get("StartLine", ""),
+                                           str(leak.get("Commit", ""))[:12], leak.get("Fingerprint", "")]))
+                          notes.append((SECRET_PRIORITY, annotation(
+                              path, f"Possible secret ({leak.get('RuleID', 'unknown rule')})",
+                              "If this is a real secret, rotate it first, then remove it.", leak.get("StartLine"))))
+                  else:
+                      body.append(f"No secrets found in {scope}.")
 
               notes.sort(key=lambda note: note[0])
               for _, line in notes[:MAX_ANNOTATIONS]:
@@ -844,17 +1080,24 @@ jobs:
               for line in warnings:
                   print(line)
 
+              title = "## Security advisory for images: " if IMAGES else "## Security advisory: "
               if problems:
-                  head = ["## Security advisory: needs attention", ""] + [f"- {p}" for p in problems]
+                  head = [title + "needs attention", ""] + [f"- {p}" for p in problems]
                   result = "; ".join(problems)
               elif existing:
-                  head, result = ["## Security advisory: nothing new to fix"], "nothing new to fix"
+                  head, result = [title + "nothing new to fix"], "nothing new to fix"
               else:
-                  head, result = ["## Security advisory: nothing to fix"], "nothing to fix"
-              head += ["", "This check is advisory. It turns red for a vulnerability in CISA's Known Exploited "
-                       "Vulnerabilities catalogue, a critical or high vulnerability that has a fix, or a possible "
-                       "secret in the new commits. On a pull request, a vulnerability counts only if the pull request "
-                       "adds it.", ""]
+                  head, result = [title + "nothing to fix"], "nothing to fix"
+              if IMAGES:
+                  head += ["", "This check is advisory. It turns red for a vulnerability in CISA's Known Exploited "
+                           "Vulnerabilities catalogue, or a critical or high vulnerability that has a fix, in an image "
+                           "that the Compose file builds or pulls. On a pull request, a vulnerability counts only if the "
+                           "pull request adds it to an image.", ""]
+              else:
+                  head += ["", "This check is advisory. It turns red for a vulnerability in CISA's Known Exploited "
+                           "Vulnerabilities catalogue, a critical or high vulnerability that has a fix, or a possible "
+                           "secret in the new commits. On a pull request, a vulnerability counts only if the pull request "
+                           "adds it.", ""]
               if head_notes:
                   head += [" ".join(head_notes), ""]
               text = "\n".join(head + body) + "\n"

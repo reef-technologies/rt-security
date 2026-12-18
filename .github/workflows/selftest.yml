@@ -78,6 +78,25 @@ jobs:
           GRYPE_DB_CACHE_DIR: ${{ runner.temp }}/grype-db
         run: python3 tests/test_dependency_scan.py -v
 
+  image-scan:
+    name: Image scan tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the tests
+        run: python3 tests/test_image_scan.py -v
+
   advisory:
     name: Advisory check on this repository
     uses: ./.github/workflows/advisory.yml
+
+  advisory-images:
+    name: Advisory check on the images of a Compose file
+    uses: ./.github/workflows/advisory.yml
+    with:
+      compose-file: tests/images/docker-compose.yml
+      setup: test -f tests/images/Dockerfile
