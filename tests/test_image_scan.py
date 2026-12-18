@@ -124,15 +124,17 @@ class ImageScanTest(unittest.TestCase):
         self.commit("First", {"shop/app": [match("openssl", "CVE-1"), match("zlib", "CVE-2", "Medium")],
                               "advisory-backups": [match("openssl", "CVE-1"), match("perl", "CVE-3", fixed="")],
                               f"{NGINX}:v1": [match("zlib", "CVE-4", "High")]})
-        code, output, summary, scan = self.check()
+        # The setup makes the file that Compose is given, as setup-prod.sh of a template project does.
+        code, output, summary, scan = self.check(SETUP="touch .env && ln -sf docker-compose.yml compose.yml",
+                                                 COMPOSE_FILE_PATH="compose.yml")
         self.assertEqual(scan.returncode, 0, scan.stdout + scan.stderr)
         self.assertTrue((self.repo / ".env").exists(), "the setup command did not run")
         self.assertEqual([call for call in self.calls() if call.startswith("syft")], [
             f"syft scan docker:advisory-backups --output syft-json={self.runner}/advisory/image-1.sbom.json",
             f"syft scan docker:{NGINX}:v1 --output syft-json={self.runner}/advisory/image-2.sbom.json",
             f"syft scan docker:shop/app --output syft-json={self.runner}/advisory/image-3.sbom.json"])
-        self.assertIn("docker compose -f docker-compose.yml build --pull", self.calls())
-        self.assertIn("docker compose -f docker-compose.yml pull --ignore-buildable --quiet", self.calls())
+        self.assertIn("docker compose -f compose.yml build --pull", self.calls())
+        self.assertIn("docker compose -f compose.yml pull --ignore-buildable --quiet", self.calls())
         self.assertEqual(list((self.runner / "advisory").glob("*.sbom.json")), [])
         self.assertEqual(code, 1)
         self.assertIn("## Security advisory for images: needs attention", summary)
@@ -145,7 +147,7 @@ class ImageScanTest(unittest.TestCase):
         # What has no fix or a lower severity does not turn the check red, once for both images.
         self.assertIn("Other findings, which do not turn the check red: critical 1, medium 1 (1 with a fix).", summary)
         self.assertNotIn("Secrets", summary)
-        # An annotation goes to the file that brings the image in.
+        # An annotation goes to the file that brings the image in, as the repository has it.
         self.assertIn("::error file=app/Dockerfile,title=openssl 1.0::", output)
         self.assertIn("::error file=backups/Dockerfile,title=openssl 1.0::", output)
         self.assertIn("::error file=docker-compose.yml,title=zlib 1.0::1 vulnerability (1 high). Upgrade to at least"

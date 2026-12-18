@@ -177,15 +177,21 @@ jobs:
           config, root, out = json.loads(Path(config).read_text()), Path(root).resolve(), Path(out)
           project = config.get("name") or "advisory"
           images = {}
+
+
+          def tracked(path, otherwise):
+              """A file as the repository has it, so that an annotation lands on it: the setup may have made a symlink."""
+              path = Path(root, path).resolve()
+              return str(path.relative_to(root)) if path.is_file() and path.is_relative_to(root) else otherwise
+
+
+          compose_file = tracked(compose_file, compose_file)
           # Services with a build come first: others that run the same image only use it.
           for name, service in sorted((config.get("services") or {}).items(), key=lambda item: ("build" not in item[1], item[0])):
               build = service.get("build")
               source = compose_file
               if build:
-                  # The Dockerfile as the repository has it, so that an annotation lands on it.
-                  dockerfile = Path(build.get("context") or root, build.get("dockerfile") or "Dockerfile").resolve()
-                  if dockerfile.is_file() and dockerfile.is_relative_to(root):
-                      source = str(dockerfile.relative_to(root))
+                  source = tracked(Path(build.get("context") or root, build.get("dockerfile") or "Dockerfile"), source)
               image = images.setdefault(service.get("image") or f"{project}-{name}",
                                         {"source": source, "built": bool(build), "services": []})
               image["services"].append(name)
