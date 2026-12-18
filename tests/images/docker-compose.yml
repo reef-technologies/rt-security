@@ -1,0 +1,8 @@
+# The images that the Self-test workflow scans: one that is built and one that is pulled.
+# Neither has packages, so the check has nothing to find and stays green.
+services:
+  built:
+    build:
+      context: .
+  pulled:
+    image: hello-world:linux

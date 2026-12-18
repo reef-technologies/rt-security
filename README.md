@@ -56,6 +56,51 @@ Projects generated from `cookiecutter-rt-django` receive this file with a templa
 If an organisation allows only selected actions and reusable workflows,
 add `reef-technologies/rt-security/.github/workflows/advisory.yml@*` to the allowed list.
 
+### Images
+
+The lockfiles say nothing about the rest of an image: the packages of its base image, programs that the
+Dockerfile downloads, and the images of others that the project runs next to its own. With `compose-file`
+the same workflow scans those instead: it builds the images of the Compose file, pulls the others, and
+scans each with Syft and Grype. The policy, the exceptions in `.vex/` and the job summary are the same;
+this run does not scan lockfiles or commits. Its check is named "Images".
+
+```yaml
+name: Security of images
+
+on:
+  pull_request:
+    paths: ["**/Dockerfile", "**/docker-compose.yml"]
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    uses: reef-technologies/rt-security/.github/workflows/advisory.yml@v1
+    with:
+      compose-file: docker-compose.yml
+      setup: ./setup-prod.sh
+```
+
+- **`compose-file`:** the Compose file whose images are scanned, as the path that `docker compose -f` takes.
+- **`setup`:** a command that runs first in the root of the repository, for what Compose needs to read the
+  file, such as an `.env`. The build gets no secrets.
+- **On a pull request** the images of the base commit are built and scanned too, and a vulnerability turns
+  the check red only if the pull request adds it to an image. Moving an image to another tag does not add
+  what the old tag had. A run from the schedule or by hand counts every vulnerability.
+- **Before a deployment:** start the workflow by hand on the branch that is about to be deployed. It
+  builds the images as a deployment would, with the base images of that moment.
+- **Exceptions:** a statement about a package covers it in every image. One whose product is an image
+  (`pkg:oci/...`) with the package as a subcomponent covers it in that image only, and only when the image
+  was pulled from a registry: an image built in the run can carry any name.
+- **Annotations** go to the Dockerfile of an image that is built, and to the Compose file for one that is pulled.
+
+The central scan of running hosts finds the same vulnerabilities a day after a deployment. This finds
+them before it.
+
 ### When the check is red
 
 - **Vulnerable dependency:** upgrade to the version under "Upgrade to at least".
@@ -149,6 +194,7 @@ Callers reference the `v1` tag.
 It is moved to a new release only after that release has passed on a test repository.
 A caller that wants to review every change can reference a commit instead.
 
+- `v1.2.0`: with `compose-file`, the check scans the images of a Compose file.
 - `v1.1.1`: files in the repository can no longer switch the check off: a `.syft.yaml`, a `.gitleaks.toml`,
   a `.gitattributes`, or a Python module named like one that the policy imports. A pull request is compared
   with the commit it was merged with, also when the base branch has moved on. Secrets added while resolving a
@@ -170,5 +216,7 @@ The tests extract the steps of the workflow and run them.
   a vulnerable PyYAML, and on pull requests that add PyYAML or leave it as it was.
   It needs `syft` and `grype` on `PATH` and downloads the vulnerability database
   unless `GRYPE_DB_CACHE_DIR` points at one.
-- The Self-test workflow runs all three with the scanners at the pinned versions, and the advisory check
-  on this repository.
+- `python3 tests/test_image_scan.py` runs the image scan and the policy with stand-ins for Docker, Syft and
+  Grype, so it builds and pulls nothing.
+- The Self-test workflow runs all four with the scanners at the pinned versions, the advisory check on this
+  repository, and the image scan on the two small images of `tests/images/`.
