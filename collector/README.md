@@ -26,19 +26,58 @@ This directory is public because every host pulls the image from here.
 
 ## Installing it
 
-The collector is an application of its own, on each host once. It needs Docker, systemd, `dpkg` and
-`amd64`, and a login on the monitoring gateway, the one that the host's logs already use.
+Once on each host. The host needs Ubuntu or Debian on `amd64`, systemd and Docker, and you need root on it.
+Where the deploy of a project installs the collector already, there is nothing to do.
+
+**1. Get the login.** The collector uploads with the login that the host's logs use on our monitoring gateway.
+A project that sends its logs there has it in its `.env`, as `LOKI_USER` and `LOKI_PASSWORD`. For any other host,
+ask whoever sent you this page: `scripts/add_loki_target.sh SERVER_GROUP ENVIRONMENT` on the monitoring server
+creates one.
+
+**2. Download the installer.**
 
 ```bash
 curl -fsSLo rt-security-collector.sh https://raw.githubusercontent.com/reef-technologies/rt-security/master/collector/rt-security-collector.sh
+```
+
+**3. Install it.** With the login in the `.env` of a project:
+
+```bash
 sudo bash rt-security-collector.sh install --login-file /root/domains/PROJECT/.env
 ```
 
-- **The login** is `LOKI_USER` and `LOKI_PASSWORD` in that file. It is read there at each run, so a new
-  password needs no action here. On a host without such a file, write the two lines to
-  `/etc/rt-security-collector/config`, readable by root only, and leave `--login-file` out.
+Without such a file, first create the collector's own configuration:
+
+```bash
+sudo install -d -m 0700 /etc/rt-security-collector
+sudo nano /etc/rt-security-collector/config
+```
+
+with these two lines, in single quotes as here:
+
+```
+LOKI_USER='rt|server_group=SERVER_GROUP;env=ENVIRONMENT'
+LOKI_PASSWORD='PASSWORD'
+```
+
+and then install it:
+
+```bash
+sudo bash rt-security-collector.sh install
+```
+
+**4. Check it.** The first run starts at once and takes a few minutes. It worked when its last lines have the word
+`uploaded`:
+
+```bash
+sudo journalctl -u rt-security-collector
+```
+
+That is all. From now on it runs every night and updates itself, and the next morning's scan has the host.
+
+- **The login** is read from its file at each run, so a new password needs no action here, and the file has to
+  stay.
 - **To run it now** and see what it does: `sudo rt-security-collector run`.
-- **What it did:** `journalctl -u rt-security-collector`.
 - **To remove it:** `sudo rt-security-collector remove`.
 
 `install` can run again at any time. It changes nothing where the collector works, also when another
