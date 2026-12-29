@@ -16,6 +16,11 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent.parent / "collector" / "rt-security-collector.sh"
 IMAGE = "registry.example.org/collector"
 FIRST, SECOND = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+# Made up, as the .env of a project has it.
+LOGIN = """\
+LOKI_USER='rt|server_group=rt_app;env=prod'
+LOKI_PASSWORD=pass/word+==
+"""
 USER, PASSWORD = "rt|server_group=rt_app;env=prod", "pass/word+=="
 
 # FAKE_WORLD: {"tag": digest or null, "signed": [...], "broken": [...], "hours": {digest: age}, "launcher": {digest: n}}
@@ -73,7 +78,7 @@ class HostTest(unittest.TestCase):
         self.config = self.root / "etc/rt-security-collector/config"
         self.good = self.root / "var/lib/rt-security-collector/good"
 
-    def login_file(self, project, text=f"SECRET_KEY=x\nLOKI_USER='{USER}'\nLOKI_PASSWORD={PASSWORD}\n"):
+    def login_file(self, project, text=f"DEBUG=0\n{LOGIN}"):
         path = self.dir / project / ".env"
         path.parent.mkdir(exist_ok=True)
         path.write_text(text)
@@ -140,7 +145,7 @@ class HostTest(unittest.TestCase):
 
     def test_login_written_to_the_configuration(self):
         self.config.parent.mkdir()
-        self.config.write_text(f"LOKI_USER={USER}\nLOKI_PASSWORD={PASSWORD}\n")
+        self.config.write_text(LOGIN)
         self.script("install")
         self.script("run")
         self.assertEqual(self.docker[-1]["env"]["GATEWAY_USER"], USER)
@@ -271,7 +276,7 @@ class HostTest(unittest.TestCase):
                             ("LOKI_USER=old\nLOKI_USER=new", "new"), ("LOKI_USER=new\r", "new"),
                             ("LOKI_USER=a#b   # comment", "a#b"), ("#LOKI_USER=old\nLOKI_USER=new", "new"),
                             (f"LOKI_USER=$(touch {planted})", f"$(touch {planted})")):
-            self.env_file = self.login_file("app", f"{line}\nLOKI_PASSWORD={PASSWORD}\n")
+            self.env_file = self.login_file("app", f"{LOGIN}{line}\n")
             self.installed()
             self.script("collect", FIRST)
             self.assertEqual(self.docker[-1]["env"]["GATEWAY_USER"], value, line)
