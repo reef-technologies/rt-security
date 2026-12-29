@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # Syft, the Docker CLI and the base image of the collector. The weekly build renews only what apt installs.
+  - package-ecosystem: docker
+    directory: /collector
+    schedule:
+      interval: weekly
+    groups:
+      collector-image:
+        patterns: ["*"]

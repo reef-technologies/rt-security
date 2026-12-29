@@ -1,17 +1,31 @@
 name: Collector
 
-# Tests the host collector on pull requests that change it, and publishes its image
-# to ghcr.io/reef-technologies/rt-security-collector when a collector-v<version> tag is pushed.
+# Tests the host collector on pull requests that change it. What is merged to master is released: the
+# image goes to ghcr.io/reef-technologies/rt-security-collector, is signed, and gets the tag that the
+# hosts follow. The same happens every week without a change, for the fixes of the packages in it.
+#
+# The hosts run an image only when THIS FILE signed it on master (SIGNER in collector/rt-security-collector.sh).
+# Renaming the file or the branch cuts them off from every later release.
 
 on:
   pull_request:
     paths:
       - "collector/**"
-      - "tests/test_collector_*.py"
+      - "tests/test_collector_*"
       - ".github/workflows/collector.yml"
   push:
-    tags:
-      - "collector-v*"
+    branches: [master]
+    paths:
+      - "collector/**"
+      - "!collector/README.md"
+      - ".github/workflows/collector.yml"
+  schedule:
+    - cron: "20 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Send the hosts back to this earlier release (sha256:...). Empty: build a new one."
+        default: ""
 
 permissions:
   contents: read
@@ -21,7 +35,10 @@ env:
 
 jobs:
   test:
+    # Going back to a release that was tested before must not wait for this, nor fail with it.
+    if: inputs.digest == ''
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -30,63 +47,108 @@ jobs:
 
       - name: Lint the scripts and run the tests
         run: |
-          shellcheck collector/*.sh
+          shellcheck collector/*.sh tests/*.sh
           python3 tests/test_collector_upload.py -v
           python3 tests/test_collector_run.py -v
+          python3 tests/test_collector_host.py -v
 
       - name: Build the image
-        run: |
-          # Tagged as collector/docker-compose.yml names it, so that Compose runs this build.
-          reference=$(sed -n 's/^ *image: *//p' collector/docker-compose.yml)
-          docker build --build-arg VERSION=test --build-arg REVISION="$GITHUB_SHA" -t "$reference" collector/
+        run: docker build --build-arg VERSION=test --build-arg REVISION="$GITHUB_SHA" -t collector:test collector/
 
-      - name: Run it once on the runner, without an upload
+      - name: Install it on the runner, update it, and remove it
+        env:
+          REGISTRY_IMAGE: registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
+        run: tests/test_collector_install.sh collector:test
+
+      - name: Move a tag as the release does it
         run: |
-          compose=(docker compose -p collector-test -f collector/docker-compose.yml)
-          "${compose[@]}" run --rm -e HOST_ID=runner -e RUN_ONCE=1 -e DRY_RUN=1 rt-security-collector
-          "${compose[@]}" run --rm --entrypoint bash rt-security-collector -c '
-            set -euo pipefail
-            cd /var/lib/rt-security-collector && mkdir check && tar -xzf ./*.tar.gz -C check && cd check
-            ls -l . images
-            grep -E "^(host_id=runner|kernel_running=|reboot_required=)" facts.txt
-            grep -q "^ID=ubuntu" os-release
-            test -s kernel-packages.txt
-            python3 -c "import json; d = json.load(open(\"host-packages.syft.json\")); assert len(d[\"artifacts\"]) > 100, len(d[\"artifacts\"])"
-            # The collector itself runs, so its image has an SBOM.
-            grep -q rt-security-collector containers.jsonl
-            test -n "$(ls images/)"
-            # The SBOMs carry no image configuration, which may hold secrets, and no lists of package files.
-            for sbom in images/*.syft.json; do
-              python3 -c "import json, sys; m = json.load(open(sys.argv[1]))[\"source\"][\"metadata\"]; assert m[\"imageID\"] and not {\"config\", \"manifest\"} & m.keys(), sorted(m)" "$sbom"
-            done
-            for sbom in host-packages.syft.json images/*.syft.json; do
-              python3 -c "import json, sys; assert not any(\"files\" in (a.get(\"metadata\") or {}) for a in json.load(open(sys.argv[1]))[\"artifacts\"]), sys.argv[1]" "$sbom"
-            done
-          '
+          image=localhost:5000/rt-security-collector  # from the step before
+          digest=$(docker buildx imagetools inspect "$image:1" --format '{{.Manifest.Digest}}')
+          collector/move_tag.sh "$image" "$digest" moved
+          # And an image index, as newer versions of Docker build it.
+          docker buildx create --use --driver-opt network=host > /dev/null
+          printf 'FROM scratch\nLABEL a=b\n' | docker buildx build -q --provenance=true --push -t "$image:index" -
+          digest=$(docker buildx imagetools inspect "$image:index" --format '{{.Manifest.Digest}}')
+          collector/move_tag.sh "$image" "$digest" moved
+
+      - name: Check the signatures of real images, as a host does
+        run: |
+          script=collector/rt-security-collector.sh
+          export RT_SECURITY_PAUSE=5
+          # Our release from before the signatures has none.
+          if "$script" signed "$IMAGE:1.1.2"; then echo "an unsigned image was accepted"; exit 1; fi
+          # Signed, but by somebody else.
+          cosign=$(sed -n 's/^COSIGN=.*:-\(.*\)}"$/\1/p' "$script")
+          if "$script" signed "$cosign"; then echo "a stranger's signature was accepted"; exit 1; fi
+          # The same image, when its own signer is the expected one.
+          RT_SECURITY_SIGNER=keyless@projectsigstore.iam.gserviceaccount.com \
+            RT_SECURITY_ISSUER=https://accounts.google.com "$script" signed "$cosign"
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/collector-v')
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+      && (needs.test.result == 'success' || inputs.digest != '')
     needs: test
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency: collector-publish
     permissions:
       contents: read
       packages: write
+      id-token: write  # the identity that signs
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Build and push
+      # A run that is started again, or overtaken by the next merge, must not bring old code back to the hosts.
+      - name: Check that master has no newer collector
+        if: inputs.digest == ''
+        run: |
+          git fetch --quiet --depth 1 origin master
+          git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- collector .github/workflows/collector.yml \
+            || { echo "::error title=Not released::master has a newer collector than this run"; exit 1; }
+
+      - name: Log in to the registry
         env:
           GITHUB_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+
+      - name: Build and push
+        id: build
+        if: inputs.digest == ''
         run: |
-          version="${GITHUB_REF_NAME#collector-v}"
-          # The reference definition must name the version being published.
-          grep -q "image: $IMAGE:$version\$" collector/docker-compose.yml \
-            || { echo "collector/docker-compose.yml does not name $IMAGE:$version"; exit 1; }
-          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
-          docker build --pull --build-arg VERSION="$version" --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE:$version" collector/
-          docker push "$IMAGE:$version"
-          # A tag can be moved; the template pins the digest.
-          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$version" | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          version="$(cat collector/VERSION).$GITHUB_RUN_NUMBER"
+          [ "$GITHUB_RUN_ATTEMPT" = 1 ] || version="$version.$GITHUB_RUN_ATTEMPT"
+          docker build --pull --build-arg VERSION="$version" --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg CREATED="$(date -u +%FT%TZ)" -t "$IMAGE:$version" collector/
+          digest=$(docker push "$IMAGE:$version" | tee /dev/stderr | sed -nE 's/.* digest: (sha256:[0-9a-f]{64}) .*/\1/p')
+          [ -n "$digest" ]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE:$version@$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install cosign
+        if: inputs.digest == ''
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      - name: Sign
+        if: inputs.digest == ''
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Give it to the hosts
+        env:
+          DIGEST: ${{ inputs.digest || steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST"; exit 1; }
+          # With the hosts' own check: a tag that they refuse would stop their updates.
+          collector/rt-security-collector.sh signed "$IMAGE@$DIGEST"
+          channel=$(sed -n 's/^CHANNEL=//p' collector/rt-security-collector.sh)
+          collector/move_tag.sh "$IMAGE" "$DIGEST" "$channel"
+          echo "Tag $channel is now $DIGEST" >> "$GITHUB_STEP_SUMMARY"
