@@ -35,6 +35,8 @@ env:
 
 jobs:
   test:
+    # Going back to a release that was tested before must not wait for this, nor fail with it.
+    if: inputs.digest == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -58,6 +60,17 @@ jobs:
           REGISTRY_IMAGE: registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
         run: tests/test_collector_install.sh collector:test
 
+      - name: Move a tag as the release does it
+        run: |
+          image=localhost:5000/rt-security-collector  # from the step before
+          digest=$(docker buildx imagetools inspect "$image:1" --format '{{.Manifest.Digest}}')
+          collector/move_tag.sh "$image" "$digest" moved
+          # And an image index, as newer versions of Docker build it.
+          docker buildx create --use --driver-opt network=host > /dev/null
+          printf 'FROM scratch\nLABEL a=b\n' | docker buildx build -q --provenance=true --push -t "$image:index" -
+          digest=$(docker buildx imagetools inspect "$image:index" --format '{{.Manifest.Digest}}')
+          collector/move_tag.sh "$image" "$digest" moved
+
       - name: Check the signatures of real images, as a host does
         run: |
           script=collector/rt-security-collector.sh
@@ -72,7 +85,9 @@ jobs:
             RT_SECURITY_ISSUER=https://accounts.google.com "$script" signed "$cosign"
 
   publish:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+      && (needs.test.result == 'success' || inputs.digest != '')
     needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -87,6 +102,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # A run that is started again, or overtaken by the next merge, must not bring old code back to the hosts.
+      - name: Check that master has no newer collector
+        if: inputs.digest == ''
+        run: |
+          git fetch --quiet --depth 1 origin master
+          git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- collector .github/workflows/collector.yml \
+            || { echo "::error title=Not released::master has a newer collector than this run"; exit 1; }
+
       - name: Log in to the registry
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -98,7 +121,9 @@ jobs:
         run: |
           set -euo pipefail
           version="$(cat collector/VERSION).$GITHUB_RUN_NUMBER"
-          docker build --pull --build-arg VERSION="$version" --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE:$version" collector/
+          [ "$GITHUB_RUN_ATTEMPT" = 1 ] || version="$version.$GITHUB_RUN_ATTEMPT"
+          docker build --pull --build-arg VERSION="$version" --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg CREATED="$(date -u +%FT%TZ)" -t "$IMAGE:$version" collector/
           digest=$(docker push "$IMAGE:$version" | tee /dev/stderr | sed -nE 's/.* digest: (sha256:[0-9a-f]{64}) .*/\1/p')
           [ -n "$digest" ]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
@@ -125,8 +150,5 @@ jobs:
           # With the hosts' own check: a tag that they refuse would stop their updates.
           collector/rt-security-collector.sh signed "$IMAGE@$DIGEST"
           channel=$(sed -n 's/^CHANNEL=//p' collector/rt-security-collector.sh)
-          docker pull --quiet "$IMAGE@$DIGEST"
-          docker tag "$IMAGE@$DIGEST" "$IMAGE:$channel"
-          docker push "$IMAGE:$channel" | tee /dev/stderr | grep " digest: $DIGEST " > /dev/null \
-            || { echo "the tag $channel does not have the digest that was signed"; exit 1; }
+          collector/move_tag.sh "$IMAGE" "$DIGEST" "$channel"
           echo "Tag $channel is now $DIGEST" >> "$GITHUB_STEP_SUMMARY"

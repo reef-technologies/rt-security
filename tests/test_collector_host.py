@@ -20,7 +20,7 @@ USER, PASSWORD = "rt|server_group=rt_app;env=prod", "pass/word+=="
 
 # FAKE_WORLD: {"tag": digest or null, "signed": [...], "broken": [...], "hours": {digest: age}, "launcher": {digest: n}}
 DOCKER = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 args, world = sys.argv[1:], json.loads(Path(os.environ["FAKE_WORLD"]).read_text())
@@ -40,7 +40,9 @@ elif args[0] == "run" and "cat" in args:
     print(script.replace("LAUNCHER=1", f"LAUNCHER={world['launcher'].get(digest, 1)}"), end="")
 elif args[0] == "run":
     if digest in world["broken"]:
-        sys.exit("collector: something is wrong with this release")
+        sys.exit(world["code"])
+    if digest in world["hangs"]:
+        time.sleep(30)
 elif args[:2] == ["image", "inspect"]:
     print((datetime.now(timezone.utc) - timedelta(hours=world["hours"].get(digest, 100))).isoformat())
 """
@@ -64,7 +66,8 @@ class HostTest(unittest.TestCase):
         for name, content in (("docker", DOCKER), ("systemctl", SYSTEMCTL)):
             (self.dir / "bin" / name).write_text(content)
             (self.dir / "bin" / name).chmod(0o755)
-        self.world = {"tag": FIRST, "signed": [FIRST, SECOND], "broken": [], "hours": {}, "launcher": {}}
+        self.world = {"tag": FIRST, "signed": [FIRST, SECOND], "broken": [], "code": 1, "hangs": [], "hours": {},
+                      "launcher": {}}
         self.env_file = self.login_file("app")
         self.bin = self.root / "usr/local/sbin/rt-security-collector"
         self.config = self.root / "etc/rt-security-collector/config"
@@ -83,6 +86,7 @@ class HostTest(unittest.TestCase):
             (self.dir / name).write_text("")
         env = {"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "RT_SECURITY_ROOT": str(self.root),
                "RT_SECURITY_IMAGE": IMAGE, "RT_SECURITY_COSIGN": "cosign", "RT_SECURITY_PAUSE": "0",
+               "RT_SECURITY_LIMIT": "3",
                "FAKE_WORLD": str(self.dir / "world"), "FAKE_LOG": str(self.dir / "docker.log"),
                "FAKE_SYSTEMCTL": str(self.dir / "systemctl.log"), "FAKE_SCRIPT": str(SCRIPT)}
         result = subprocess.run(["bash", str(script or SCRIPT), *map(str, args)], env=env, capture_output=True,
@@ -111,7 +115,7 @@ class HostTest(unittest.TestCase):
         self.assertIn("ExecStart=/usr/local/sbin/rt-security-collector run",
                       (self.root / "etc/systemd/system/rt-security-collector.service").read_text())
         self.assertEqual(self.systemctl, ["daemon-reload", "enable --now rt-security-collector.timer",
-                                          "start rt-security-collector.service"])
+                                          "start --no-block rt-security-collector.service"])
         self.assertIn(f"reports as {USER}", self.output)
         self.assertNotIn(PASSWORD, self.output)
 
@@ -144,7 +148,7 @@ class HostTest(unittest.TestCase):
     def test_second_project_on_the_host(self):
         self.installed()
         other = self.login_file("other", "LOKI_USER=other\nLOKI_PASSWORD=other\n")
-        self.script("install", "--login-file", other)
+        self.script("install", "--login-file", other, "--owner", "other", "--min-age-hours", "0")
         self.assertIn(f"already installed, with the login of {self.env_file}", self.output)
         self.assertEqual(self.config.read_text(), f"LOGIN_FILE={self.env_file}\n")
         # The first project has left the host.
@@ -233,12 +237,21 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.good.read_text().strip(), FIRST)
         self.assertEqual(self.launcher(), "1")
 
-    def test_failure_is_a_failure(self):
-        # systemd starts the unit again an hour later.
+    def test_hanging_release_falls_back(self):
         self.installed()
         self.script("run")
-        self.world["broken"] = [FIRST]
-        self.script("run", code=1)
+        self.world.update(tag=SECOND, hangs=[SECOND])
+        self.script("run")
+        self.assertEqual([digest for digest, _ in self.runs()], [SECOND, FIRST])
+
+    def test_failure_is_tried_again(self):
+        # systemd starts the unit again an hour later, but not after the exit codes 2 and 3.
+        self.installed()
+        self.script("run")
+        # What the collector exits with when the gateway gives no URL, or Docker does not answer.
+        for exit_code in (1, 2, 3):
+            self.world.update(broken=[FIRST], code=exit_code)
+            self.script("run", code=1)
         self.world.update(tag=SECOND, broken=[FIRST, SECOND])
         self.script("run", code=1)
 

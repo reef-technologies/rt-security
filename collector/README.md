@@ -59,22 +59,24 @@ their Docker. Production and staging each need one of their own, or they count a
 ## How it runs and updates
 
 Nothing runs all the time. A systemd timer starts [`rt-security-collector.sh`](rt-security-collector.sh)
-once a day, between 00:00 and 03:00 UTC, and an hour after a run that failed. Each run
+once a day, between 00:00 and 03:00 UTC, and again an hour after a run that failed. Each run
 
 1. asks the registry for the release that has the tag `1`,
 2. takes it when it is signed and at least 24 hours old, and else the last one that worked,
 3. runs it once, as `docker run --rm`,
-4. runs the last one that worked, when a new release fails.
+4. runs the last one that worked, when a new release fails or takes longer than 3 hours.
 
 A release that has worked replaces the script on the host with its own. So a release can also change how
-it is run, and nobody has to visit the hosts. The line `update=` in the host record tells the central scan
-what happened: `current`, `updated`, `waiting`, `refused`, `failed` or `unreachable`.
+it is run, and nobody has to visit the hosts. The host record tells what happened, in the line `update=`
+(`current`, `updated`, `waiting`, `refused`, `failed` or `unreachable`), and when the release that ran was
+built, in `collector_created=`.
 
 The Docker socket is equivalent to root on the host, so the tag alone must not decide what runs there. The
 host accepts an image only with a [Sigstore](https://docs.sigstore.dev/) signature of the workflow
 `collector.yml` of this repository on `master`. `cosign` checks it, in a container that the script pins by
-digest. A tag that somebody moved, or an image pushed with a stolen token, is refused. What this does not
-stop is a bad change that is merged to `master`.
+digest. An image that somebody else built is refused, also when the tag points to it. This does not stop a
+bad change that is merged to `master`, nor a tag that somebody with write access to the package points back
+to an earlier release of ours.
 
 ## Releasing
 
@@ -87,7 +89,10 @@ and builds the image, signs it, checks the signature as a host does, and moves t
   `rt-security-collector.sh` is raised by hand, there and in the workflow.
 - **To go back,** run the workflow by hand with the digest of an earlier signed release. Hosts take it with
   their next run. Then fix or revert the change on `master`: the next build moves the tag again.
-- **A change of `rt-security-collector.sh`** also raises `LAUNCHER` in it.
+- **A change of `rt-security-collector.sh`** also raises `LAUNCHER` in it: `install` replaces the script on a
+  host only by a newer one. That also repairs a host whose script no longer accepts any release. For the same
+  reason a fault in the script needs a release with a higher number. Going back does not last where a project
+  has the newer copy, as its next deploy installs it again.
 
 The image is `ghcr.io/reef-technologies/rt-security-collector`: Syft, the Docker CLI and the scripts, on
 Ubuntu 24.04, for `amd64` only so far.

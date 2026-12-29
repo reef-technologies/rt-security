@@ -59,8 +59,20 @@ for _ in $(seq 20); do curl -fsS localhost:5000/v2/ > /dev/null 2>&1 && break; s
 printf "LOKI_USER='rt|server_group=runner;env=test'\nLOKI_PASSWORD=not-a-password\n" > "$WORK/.env"
 
 first=$(release first)
-cosign accept
+cosign refuse
 sudo "$SCRIPT" install --login-file "$WORK/.env" --owner somebody --min-age-hours 0
+for _ in $(seq 60); do
+  [ "$(systemctl show -p SubState --value "$UNIT")" != auto-restart ] || break
+  sleep 1
+done
+[ "$(systemctl show -p SubState --value "$UNIT")" = auto-restart ] || wrong "a failed first run is not tried again"
+# The next deploy of the project must not wait for that.
+sudo timeout 30 "$SCRIPT" install --login-file "$WORK/.env" || wrong "install waits, or fails, after a failed run"
+sudo systemctl stop "$UNIT"
+check "failed first run"
+
+cosign accept
+sudo systemctl start "$UNIT"
 systemctl is-enabled rt-security-collector.timer > /dev/null || wrong "the timer is not enabled"
 systemctl list-timers --all rt-security-collector.timer --no-pager
 finished

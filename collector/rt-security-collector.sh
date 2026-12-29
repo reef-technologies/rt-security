@@ -25,6 +25,7 @@ SIGNER="${RT_SECURITY_SIGNER:-https://github.com/reef-technologies/rt-security/.
 ISSUER="${RT_SECURITY_ISSUER:-https://token.actions.githubusercontent.com}"
 COSIGN="${RT_SECURITY_COSIGN:-ghcr.io/sigstore/cosign/cosign:v3.1.7@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d}"
 PAUSE="${RT_SECURITY_PAUSE:-30}"
+LIMIT="${RT_SECURITY_LIMIT:-3h}"  # for the first run of a release; RuntimeMaxSec leaves time for the one before
 
 NAME=rt-security-collector
 ROOT="${RT_SECURITY_ROOT:-}"  # for the tests
@@ -80,7 +81,7 @@ check_host() {
   [ "$(uname -m)" = x86_64 ] || fail 2 "there is no image for $(uname -m) yet"
   [ -s "$ROOT/var/lib/dpkg/status" ] || fail 2 "only Debian and Ubuntu hosts are supported"
   command -v systemctl > /dev/null || fail 2 "the host has no systemd"
-  docker version > /dev/null 2>&1 || fail 2 "Docker does not answer"
+  docker version > /dev/null 2>&1 || fail 1 "Docker does not answer"
 }
 
 # --- install and remove ---------------------------------------------------------------
@@ -96,6 +97,7 @@ write_unit() {
 }
 
 # Type=simple, as older versions of systemd do not start a oneshot unit again after a failure.
+# The exit codes 2 and 3 are for what an hour does not change: the wrong host, or no login.
 units() {
   UNITS_CHANGED=""
   write_unit "$NAME.service" << UNIT
@@ -132,6 +134,7 @@ UNIT
 
 install_collector() {
   local file="" owner="" hours="" installed source
+  local other=""  # set when another project of the host has installed the collector: its options stay
   while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || fail 2 "$1 needs a value"
     case "$1" in
@@ -158,12 +161,13 @@ install_collector() {
   if [ -n "$file" ] && [ "$file" != "$(login_file)" ]; then
     if login "$(login_file)"; then
       say "already installed, with the login of $(login_file)"
+      other=1
     else
       put LOGIN_FILE "$file"
     fi
   fi
-  [ -z "$owner" ] || put OWNER "$owner"
-  [ -z "$hours" ] || put MIN_AGE_HOURS "$hours"
+  [ -z "$owner" ] || [ -n "$other" ] || put OWNER "$owner"
+  [ -z "$hours" ] || [ -n "$other" ] || put MIN_AGE_HOURS "$hours"
 
   installed=$(sed -n 's/^LAUNCHER=//p' "$BIN" 2> /dev/null) || true
   if [ "${installed:-0}" -lt "$LAUNCHER" ]; then
@@ -175,7 +179,8 @@ install_collector() {
   "$BIN" units
   systemctl enable --now "$NAME.timer"
   if [ ! -s "$STATE/good" ]; then
-    systemctl start "$NAME.service"
+    # Without waiting: after a failed run, systemd may hold a start back until the next try, an hour later.
+    systemctl start --no-block "$NAME.service"
     login "$(login_file)"
     say "installed; the first run has started and reports as $GATEWAY_USER. See: journalctl -u $NAME"
   fi
@@ -252,11 +257,11 @@ look_for_release() {
   fi
 }
 
-# Runs a release the way its own script does it.
+# Runs a release the way its own script does it. One that hangs has failed too.
 try_release() {
   docker run --rm --network none --entrypoint cat "$IMAGE@$1" "$IN_IMAGE" > "$STATE/launcher.new" \
     && bash -n "$STATE/launcher.new" \
-    && bash "$STATE/launcher.new" collect "$1" "$UPDATE"
+    && timeout -k 60 "$LIMIT" bash "$STATE/launcher.new" collect "$1" "$UPDATE"
 }
 
 run() {
@@ -289,7 +294,8 @@ run() {
     say "$UPDATE" >&2
   fi
   [ -n "$GOOD" ] || fail 1 "there is no earlier release to run"
-  bash "$BIN" collect "$GOOD" "$UPDATE"
+  # Whatever the exit code of the container means, it is worth another try in an hour.
+  bash "$BIN" collect "$GOOD" "$UPDATE" || fail 1 "the run failed"
 }
 
 # collect <digest> <what happened to the update>: one run of a release that was checked before.
