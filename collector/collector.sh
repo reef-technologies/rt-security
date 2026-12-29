@@ -94,6 +94,9 @@ free_mb() { df -Pm "$TMPDIR" 2> /dev/null | awk 'NR==2 {print $4}'; }
   # Docker's own ID of this machine: the central scan tells the machines of one login apart by it.
   echo "machine=$(docker info --format '{{.ID}}' 2> /dev/null || true)"
   echo "collector=rt-security $VERSION container"
+  # From the host's rt-security-collector.sh: whether it follows the releases, and who gets the findings.
+  echo "update=$(tr '\n' ' ' <<< "${UPDATE:-}")"
+  echo "owner=$(tr -cd '[:alnum:]-' <<< "${OWNER:-}")"
   echo "kernel_running=$(uname -r)"
   echo "arch=$(uname -m)"
   echo "cpus=$(nproc)"

@@ -24,23 +24,77 @@ It holds no policy, no vulnerability database and no secrets of its own. The cen
 in the private `rt-security-state`, matches the SBOMs against the vulnerability database.
 This directory is public because every host pulls the image from here.
 
-## Image
+## Installing it
 
-`ghcr.io/reef-technologies/rt-security-collector:<version>`, built from this directory by
-`.github/workflows/collector.yml` when a `collector-v<version>` tag is pushed. It contains
-Syft, the Docker CLI and the two scripts, on Ubuntu 24.04, for `amd64` only so far.
+The collector is an application of its own, on each host once. It needs Docker, systemd, `dpkg` and
+`amd64`, and a login on the monitoring gateway, the one that the host's logs already use.
 
-## Running it
+```bash
+curl -fsSLo rt-security-collector.sh https://raw.githubusercontent.com/reef-technologies/rt-security/master/collector/rt-security-collector.sh
+sudo bash rt-security-collector.sh install --login-file /root/domains/PROJECT/.env
+```
 
-It runs as a Compose service next to the project's containers:
+- **The login** is `LOKI_USER` and `LOKI_PASSWORD` in that file. It is read there at each run, so a new
+  password needs no action here. On a host without such a file, write the two lines to
+  `/etc/rt-security-collector/config`, readable by root only, and leave `--login-file` out.
+- **To run it now** and see what it does: `sudo rt-security-collector run`.
+- **What it did:** `journalctl -u rt-security-collector`.
+- **To remove it:** `sudo rt-security-collector remove`.
 
-- **Template projects**, both deployment types, carry the service in their compose files and
-  receive it with the template. On `direct` hosts it starts with the next deploy; on `aws`
-  hosts with the next instance refresh.
-- **Other hosts** run `docker-compose.yml` from this directory on its own.
+`install` can run again at any time. It changes nothing where the collector works, also when another
+project of the host installed it, so a project can call it in each deploy.
 
-[`docker-compose.yml`](docker-compose.yml) is the reference service definition. The
-container needs the Docker socket and reads a few host paths, all read-only:
+| Option of `install` | Line in the configuration | Meaning |
+|---|---|---|
+| `--login-file FILE` | `LOGIN_FILE` | The file with the login. The first one stays, as long as it has a login. |
+| `--owner LOGIN` | `OWNER` | GitHub login of the person who answers for the host. It is part of the host record. |
+| `--min-age-hours N` | `MIN_AGE_HOURS` | How old a release has to be, 24 by default. With 0 the host tests new releases for the others. |
+
+The login decides the host's prefix in the store: `rt|server_group=rt_rat;env=prod` writes under
+`hosts/rt_rat@prod/`. The tenant, here `rt`, is not part of it: a deployment that moves to another keeps
+its prefix. The host needs no new secret, no host ID and no AWS account that the store knows. The machines
+of one server group and environment can share a login: the central scan tells them apart by the ID of
+their Docker. Production and staging each need one of their own, or they count as one host.
+
+## How it runs and updates
+
+Nothing runs all the time. A systemd timer starts [`rt-security-collector.sh`](rt-security-collector.sh)
+once a day, between 00:00 and 03:00 UTC, and an hour after a run that failed. Each run
+
+1. asks the registry for the release that has the tag `1`,
+2. takes it when it is signed and at least 24 hours old, and else the last one that worked,
+3. runs it once, as `docker run --rm`,
+4. runs the last one that worked, when a new release fails.
+
+A release that has worked replaces the script on the host with its own. So a release can also change how
+it is run, and nobody has to visit the hosts. The line `update=` in the host record tells the central scan
+what happened: `current`, `updated`, `waiting`, `refused`, `failed` or `unreachable`.
+
+The Docker socket is equivalent to root on the host, so the tag alone must not decide what runs there. The
+host accepts an image only with a [Sigstore](https://docs.sigstore.dev/) signature of the workflow
+`collector.yml` of this repository on `master`. `cosign` checks it, in a container that the script pins by
+digest. A tag that somebody moved, or an image pushed with a stolen token, is refused. What this does not
+stop is a bad change that is merged to `master`.
+
+## Releasing
+
+`.github/workflows/collector.yml` releases what is merged to `master` and changes this directory: it tests
+and builds the image, signs it, checks the signature as a host does, and moves the tag `1`. The version is
+`VERSION` and the number of the workflow run.
+
+- **Every Monday** it builds the image again, for the fixes of the packages in it.
+- **Dependabot** proposes new versions of the base image, Syft and the Docker CLI. `cosign` in
+  `rt-security-collector.sh` is raised by hand, there and in the workflow.
+- **To go back,** run the workflow by hand with the digest of an earlier signed release. Hosts take it with
+  their next run. Then fix or revert the change on `master`: the next build moves the tag again.
+- **A change of `rt-security-collector.sh`** also raises `LAUNCHER` in it.
+
+The image is `ghcr.io/reef-technologies/rt-security-collector`: Syft, the Docker CLI and the scripts, on
+Ubuntu 24.04, for `amd64` only so far.
+
+## The container
+
+`rt-security-collector.sh` gives the container the Docker socket and a few host paths, all read-only:
 
 | Mount | For |
 |---|---|
@@ -50,53 +104,23 @@ container needs the Docker socket and reads a few host paths, all read-only:
 | `/run` under `/host` | Whether the host needs a reboot. |
 | `/usr/local` under `/host` | AWS CLI v2 and its certificate bundle, which no package database lists. |
 
-It runs first 5 to 10 minutes after the container starts, so a deploy has started the project's
-containers by then, and then every 24 hours; after a failed run it tries again in an hour. One
-collector per host is enough. A second one, of another project on the host, does no harm to the
-first: with the same login or host ID it uploads the same record again, and with another one the
-host appears twice in the store.
+It asks the gateway for an upload URL with the login. The URL is valid for 15 minutes and for one archive.
 
-Pin the image by digest where a host runs it: a tag can be moved, and the Docker socket is
-equivalent to root on the host. The publishing workflow prints the digest in its summary.
+Up to version 1.1.2 the container was a service in a project's Compose file, and ran all the time. That
+still works: without `RUN_ONCE=1` it runs 5 to 10 minutes after it starts and then every 24 hours. It then
+stays at the version in the Compose file. During a move both can run: with the same login they upload the
+same record. It can also upload with a credential of the store instead of a login, from `HOST_ID`,
+`BUCKET`, `AWS_DEFAULT_REGION` and `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`, or the role of the
+EC2 instance. `rt-security-collector.sh` does not offer that.
 
-## Configuration
-
-The collector uploads in one of two ways:
-
-- **With the host's login on the monitoring gateway,** the one its logs already use. The gateway
-  answers with a URL that is valid for 15 minutes and for one archive, and the login decides the
-  host's prefix in the store: `rt|server_group=rt_rat;env=prod` writes under `hosts/rt_rat@prod/`.
-  The tenant, here `rt`, is not part of it: a deployment that moves to another keeps its prefix.
-  The host needs no new secret, no host ID and no AWS account that the store knows. The machines of
-  one server group and environment can share a login: the central scan tells them apart by the ID of
-  their Docker. Production and staging each need one of their own, or they count as one host.
-- **With a credential of the store,** for a host without such a login.
-
-| Compose variable | Collector variable | Value |
-|---|---|---|
-| `RT_SECURITY_GATEWAY_URL` | `GATEWAY_URL` | Where the gateway gives out upload URLs. When it is set, the variables of the store are not used. |
-| `RT_SECURITY_GATEWAY_USER`, `RT_SECURITY_GATEWAY_PASSWORD` | `GATEWAY_USER`, `GATEWAY_PASSWORD` | The host's login on the gateway. |
-| `RT_SECURITY_HOST_ID` | `HOST_ID` | The host's CADM name; for an `aws` deployment, its name, such as `project-prod`. Its prefix in the store. |
-| `RT_SECURITY_BUCKET` | `BUCKET` | The store's bucket. |
-| `RT_SECURITY_REGION` | `AWS_DEFAULT_REGION` | The bucket's region. |
-| `RT_SECURITY_ACCESS_KEY_ID`, `RT_SECURITY_SECRET_ACCESS_KEY` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | A credential that can only write under `hosts/<host-id>/`. Not needed on an EC2 instance whose role can. |
-
-An EC2 instance role needs `s3:PutObject` on `hosts/<host-id>/*` of the store, and the collector
-reads its temporary credential from the instance metadata service (IMDSv2). A container reaches
-that service when the instance's hop limit is 2, the default of current Ubuntu AMIs. From another
-AWS account than the store's it also needs a bucket policy there.
-
-Without a gateway login, or a host ID, a store and a credential, the collector stays idle and says
-so in its log, so a project can take the template change before its host is set up. It looks every
-hour whether the EC2 instance has got a role by then.
-
-For a test, `RUN_ONCE=1` runs it once and exits, and `DRY_RUN=1` stops before the upload
-and leaves the archive in `/var/lib/rt-security-collector`.
+`DRY_RUN=1` stops before the upload and leaves the archive in `/var/lib/rt-security-collector`.
 
 ## What it changes on the host
 
-Nothing outside its container and its volume. It does not install packages, run `apt
-update` or touch Docker's images; Syft reads images through the Docker API.
+The script, its configuration, its state in `/var/lib/rt-security-collector`, two systemd units, and in
+Docker a volume and the images of the collector and of `cosign`. It does not install packages, run `apt
+update` or touch other images; Syft reads images through the Docker API. `remove` takes all of it away but
+the image of `cosign`.
 
 ## The signer behind the gateway
 
