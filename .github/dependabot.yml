@@ -8,3 +8,8 @@ updates:
     groups:
       collector-image:
         patterns: ["*"]
+    ignore:
+      # New builds of 24.04 are welcome, other releases of Ubuntu are not: the base only has to be as new as the
+      # newest host, and 26.04 brought about 100 more findings without a fix into the record of every host.
+      - dependency-name: ubuntu
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
