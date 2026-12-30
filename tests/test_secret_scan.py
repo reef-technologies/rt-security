@@ -76,6 +76,16 @@ class SecretScanTest(unittest.TestCase):
         head = self.commit("NOTES.md", "nothing secret\n")
         self.assertEqual(self.scan(leaked, head), [])
 
+    def test_first_push_of_a_branch_scans_every_commit(self):
+        self.commit("settings.py", f'api_key = "{self.random_value}"\n')
+        head = self.commit("NOTES.md", "nothing secret\n")
+        self.assertEqual([leak["File"] for leak in self.scan("0" * 40, head)], ["settings.py"])
+
+    def test_without_the_commit_before_the_push_the_last_one_is_scanned(self):
+        self.commit("settings.py", f'api_key = "{self.random_value}"\n')
+        head = self.commit("NOTES.md", "nothing secret\n")
+        self.assertEqual(self.scan("1" * 40, head), [])
+
     def test_gitleaks_toml_of_the_repository_is_not_read(self):
         self.commit(".gitleaks.toml", "[[rules]]\nid = \"nothing\"\nregex = 'never-matches'\n")
         head = self.commit("settings.py", f'api_key = "{self.random_value}"\n')

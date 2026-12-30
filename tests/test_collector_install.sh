@@ -56,7 +56,8 @@ docker run -d --name registry -p 5000:5000 "${REGISTRY_IMAGE:-registry:3}" > /de
 printf 'FROM %s\nENTRYPOINT ["/bin/true"]\n' "$BUILT" | docker build -q -t cosign:accept - > /dev/null
 printf 'FROM %s\nENTRYPOINT ["/bin/false"]\n' "$BUILT" | docker build -q -t cosign:refuse - > /dev/null
 for _ in $(seq 20); do curl -fsS localhost:5000/v2/ > /dev/null 2>&1 && break; sleep 1; done
-printf "LOKI_USER='rt|server_group=runner;env=test'\nLOKI_PASSWORD=not-a-password\n" > "$WORK/.env"
+printf "LOKI_URL=https://loki.reef.pl\nLOKI_USER='rt|server_group=runner;env=test'\nLOKI_PASSWORD=not-a-password\n" \
+  > "$WORK/.env"
 
 first=$(release first)
 cosign refuse

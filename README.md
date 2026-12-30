@@ -11,7 +11,7 @@ A reusable workflow for pull requests and pushes to the default branch:
 1. Syft lists the dependencies declared in the repository's lockfiles and manifests
    (`uv.lock`, `requirements*.txt`, `package-lock.json`, GitHub Actions workflows and others),
    and Grype matches them against its vulnerability database.
-2. gitleaks scans the new commits for secrets.
+2. gitleaks scans the new commits for secrets. On the first push of a branch, those are all its commits.
 3. The policy step applies the repository's exceptions and turns the check red if it finds:
    - a vulnerability in CISA's Known Exploited Vulnerabilities catalogue, with or without a fix;
    - a critical or high severity vulnerability that has a fix;
@@ -194,6 +194,7 @@ Callers reference the `v1` tag.
 It is moved to a new release only after that release has passed on a test repository.
 A caller that wants to review every change can reference a commit instead.
 
+- `v1.2.1`: the first push of a branch is scanned for secrets in all its commits, not only in the last one.
 - `v1.2.0`: with `compose-file`, the check scans the images of a Compose file.
 - `v1.1.1`: files in the repository can no longer switch the check off: a `.syft.yaml`, a `.gitleaks.toml`,
   a `.gitattributes`, or a Python module named like one that the policy imports. A pull request is compared
