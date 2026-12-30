@@ -22,7 +22,7 @@ def number(script):
 
 
 LAUNCHER = number(SCRIPT)
-FIRST, SECOND = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+FIRST, SECOND, THIRD = ("sha256:" + letter * 64 for letter in "abc")
 # Made up, as the .env of a project has it.
 LOGIN = """\
 LOKI_USER='rt|server_group=rt_app;env=prod'
@@ -30,7 +30,7 @@ LOKI_PASSWORD=pass/word+==
 """
 USER, PASSWORD = "rt|server_group=rt_app;env=prod", "pass/word+=="
 
-# FAKE_WORLD: {"tag": digest or null, "signed": [...], "broken": [...], "hours": {digest: age}, "launcher": {digest: n}}
+# FAKE_WORLD: {"tag": digest or null, "signed": [...], "gone": [...], "broken": [...], "hours": {digest: age}, "launcher": {digest: n}}
 DOCKER = """#!/usr/bin/env python3
 import json, os, re, sys, time
 from datetime import datetime, timedelta, timezone
@@ -40,7 +40,10 @@ digest = next((arg.rpartition("@")[2] for arg in args if "@sha256:" in arg), "")
 names = ("GATEWAY_URL", "GATEWAY_USER", "GATEWAY_PASSWORD", "OWNER", "UPDATE", "RUN_ONCE", "DRY_RUN")
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "env": {name: os.environ.get(name) for name in names}}) + "\\n")
-if args[0] == "pull":
+if args[0] == "pull" and digest:
+    if digest in world["gone"]:
+        sys.exit("manifest unknown")
+elif args[0] == "pull":
     if not world["tag"]:
         sys.exit("no route to the registry")
     print(f"1: Pulling from collector\\nDigest: {world['tag']}\\nStatus: Image is up to date")
@@ -80,12 +83,13 @@ class HostTest(unittest.TestCase):
         for name, content in (("docker", DOCKER), ("systemctl", SYSTEMCTL)):
             (self.dir / "bin" / name).write_text(content)
             (self.dir / "bin" / name).chmod(0o755)
-        self.world = {"tag": FIRST, "signed": [FIRST, SECOND], "broken": [], "code": 1, "hangs": [], "hours": {},
+        self.world = {"tag": FIRST, "signed": [FIRST, SECOND, THIRD], "gone": [], "broken": [], "code": 1, "hangs": [], "hours": {},
                       "launcher": {}}
         self.env_file = self.login_file("app")
         self.bin = self.root / "usr/local/sbin/rt-security-collector"
         self.config = self.root / "etc/rt-security-collector/config"
         self.good = self.root / "var/lib/rt-security-collector/good"
+        self.waiting = self.root / "var/lib/rt-security-collector/waiting"
 
     def login_file(self, project, text=f"DEBUG=0\n{LOGIN}"):
         path = self.dir / project / ".env"
@@ -237,6 +241,67 @@ class HostTest(unittest.TestCase):
         # A project whose copy of the script is older does not bring it back.
         self.installed()
         self.assertEqual(self.launcher(), LAUNCHER + 1)
+
+    def waits_for_second(self, age=20):
+        self.installed()
+        self.script("run")
+        self.world.update(tag=SECOND, hours={SECOND: age})
+        self.script("run")
+        self.assertEqual(self.waiting.read_text().strip(), SECOND)
+
+    def test_newer_release_does_not_start_the_wait_again(self):
+        self.waits_for_second()
+        self.world.update(tag=THIRD, hours={SECOND: 23, THIRD: 1})
+        self.script("run")
+        self.assertEqual(self.runs(), [(FIRST, f"waiting: {SECOND} is 23 of 24 hours old")])
+        self.world.update(tag=THIRD, hours={SECOND: 24, THIRD: 2})
+        self.script("run")
+        self.assertEqual(self.runs(), [(SECOND, f"updated to {SECOND}")])
+        self.assertEqual(self.waiting.read_text().strip(), THIRD)
+        self.world["hours"] = {THIRD: 24}
+        self.script("run")
+        self.assertEqual(self.runs(), [(THIRD, f"updated to {THIRD}")])
+        self.assertFalse(self.waiting.exists())
+
+    def test_releases_faster_than_the_wait(self):
+        """A release every 7 hours for three weeks, and a run once a day."""
+        self.installed()
+        self.script("run")
+        ages = {}
+        for day in range(1, 22):
+            now = day * 24
+            releases = {f"sha256:{number:064x}": now - number * 7 for number in range(1, now // 7 + 1)}
+            self.world.update(tag=min(releases, key=releases.get), signed=[FIRST, *releases], hours=releases)
+            self.script("run")
+            ages[day] = releases.get(self.good.read_text().strip())
+        self.assertIsNone(ages.pop(1))
+        self.assertTrue(all(24 <= age < 72 for age in ages.values()), ages)
+
+    def test_going_back_ends_the_wait(self):
+        for back, runs, waiting in ((FIRST, [(FIRST, "current")], None),
+                                    (THIRD, [(FIRST, f"waiting: {THIRD} is 22 of 24 hours old")], THIRD)):
+            with self.subTest(back):
+                self.waits_for_second()
+                self.world.update(tag=back, hours={SECOND: 21, THIRD: 22})
+                self.script("run")
+                self.assertEqual(self.runs(), runs)
+                self.assertEqual(self.waiting.read_text().strip() if self.waiting.exists() else None, waiting)
+                self.script("remove")
+
+    def test_release_that_the_registry_no_longer_has(self):
+        self.waits_for_second()
+        self.world.update(tag=THIRD, gone=[SECOND], hours={SECOND: 30, THIRD: 5})
+        self.script("run")
+        self.assertEqual(self.runs(), [(FIRST, f"waiting: {THIRD} is 5 of 24 hours old")])
+        self.assertEqual(self.waiting.read_text().strip(), THIRD)
+
+    def test_broken_release_that_was_waited_for(self):
+        self.waits_for_second()
+        self.world.update(tag=THIRD, broken=[SECOND], hours={SECOND: 30, THIRD: 5})
+        self.script("run")
+        self.assertEqual(self.runs()[-1], (FIRST, f"failed: {SECOND} did not work"))
+        self.script("run")
+        self.assertEqual(self.runs(), [(FIRST, f"waiting: {THIRD} is 5 of 24 hours old")])
 
     def test_test_host_does_not_wait(self):
         self.installed("--min-age-hours", "0")

@@ -101,7 +101,8 @@ Nothing runs all the time. A systemd timer starts [`rt-security-collector.sh`](r
 once a day, between 00:00 and 03:00 UTC, and again an hour after a run that failed. Each run
 
 1. asks the registry for the release that has the tag `1`,
-2. takes it when it is signed and at least 24 hours old, and else the last one that worked,
+2. takes it when it is signed and at least 24 hours old, and else the last one that worked. A newer release does
+   not start this wait again: the host takes the one it has waited for, and then waits for the next,
 3. runs it once, as `docker run --rm`,
 4. runs the last one that worked, when a new release fails or takes longer than 3 hours.
 
@@ -127,7 +128,9 @@ and builds the image, signs it, checks the signature as a host does, and moves t
 - **Dependabot** proposes new versions of the base image, Syft and the Docker CLI. `cosign` in
   `rt-security-collector.sh` is raised by hand, there and in the workflow.
 - **To go back,** run the workflow by hand with the digest of an earlier signed release. Hosts take it with
-  their next run. Then fix or revert the change on `master`: the next build moves the tag again.
+  their next run, and no longer wait for the later one. Give them a day for that. Then fix or revert the
+  change on `master`: the next build moves the tag again. A host that has not seen the tag go back still
+  takes the release it waits for, a day before the one with the fix.
 - **A change of `rt-security-collector.sh`** also raises `LAUNCHER` in it: `install` replaces the script on a
   host only by a newer one. That also repairs a host whose script no longer accepts any release. For the same
   reason a fault in the script needs a release with a higher number. Going back does not last where a project
