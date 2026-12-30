@@ -15,6 +15,13 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "collector" / "rt-security-collector.sh"
 IMAGE = "registry.example.org/collector"
+
+
+def number(script):
+    return int(re.search(r"^LAUNCHER=(\d+)$", script.read_text(), re.M)[1])
+
+
+LAUNCHER = number(SCRIPT)
 FIRST, SECOND = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 # Made up, as the .env of a project has it.
 LOGIN = """\
@@ -25,7 +32,7 @@ USER, PASSWORD = "rt|server_group=rt_app;env=prod", "pass/word+=="
 
 # FAKE_WORLD: {"tag": digest or null, "signed": [...], "broken": [...], "hours": {digest: age}, "launcher": {digest: n}}
 DOCKER = """#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, re, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 args, world = sys.argv[1:], json.loads(Path(os.environ["FAKE_WORLD"]).read_text())
@@ -42,7 +49,9 @@ elif args[0] == "run" and "verify" in args:
         sys.exit("Error: no signatures found")
 elif args[0] == "run" and "cat" in args:
     script = Path(os.environ["FAKE_SCRIPT"]).read_text()
-    print(script.replace("LAUNCHER=1", f"LAUNCHER={world['launcher'].get(digest, 1)}"), end="")
+    if digest in world["launcher"]:
+        script = re.sub(r"^LAUNCHER=\\d+$", f"LAUNCHER={world['launcher'][digest]}", script, flags=re.M)
+    print(script, end="")
 elif args[0] == "run":
     if digest in world["broken"]:
         sys.exit(world["code"])
@@ -105,7 +114,7 @@ class HostTest(unittest.TestCase):
         self.script("install", "--login-file", self.env_file, *args)
 
     def launcher(self):
-        return re.search(r"^LAUNCHER=(\d+)$", self.bin.read_text(), re.M)[1]
+        return number(self.bin)
 
     def runs(self):
         """(digest, what the host's record says about the update) of each run of the collector."""
@@ -142,6 +151,24 @@ class HostTest(unittest.TestCase):
         self.script("install", "--login-file", self.dir / "missing", code=2)
         self.assertFalse(self.config.exists() or self.bin.exists())
         self.assertEqual(self.systemctl, [])
+
+    def test_login_of_another_loki_is_not_used(self):
+        own = self.login_file("own", "LOKI_URL=https://loki.example.org\n" + LOGIN)
+        self.script("install", "--login-file", own, code=3)
+        self.assertIn("for loki.reef.pl", self.output)
+        self.assertFalse(self.config.exists() or self.bin.exists())
+        self.assertEqual(self.systemctl, [])
+        # The project gets a Loki of its own after the installation.
+        self.installed()
+        self.env_file.write_text("LOKI_URL=http://loki:3100\n" + LOGIN)
+        self.script("run", code=3)
+        self.assertEqual(self.runs(), [])
+
+    def test_addresses_of_the_gateway(self):
+        for url in ("https://loki.reef.pl", "'https://Loki.reef.pl:443/loki/api/v1/push'", "loki.reef.pl", ""):
+            with self.subTest(url):
+                self.env_file.write_text(f"LOKI_URL={url}\n" + LOGIN)
+                self.installed()
 
     def test_login_written_to_the_configuration(self):
         self.config.parent.mkdir()
@@ -198,18 +225,18 @@ class HostTest(unittest.TestCase):
     def test_new_release_waits_for_a_day(self):
         self.installed()
         self.script("run")
-        self.world.update(tag=SECOND, hours={SECOND: 23}, launcher={SECOND: 2})
+        self.world.update(tag=SECOND, hours={SECOND: 23}, launcher={SECOND: LAUNCHER + 1})
         self.script("run")
         self.assertEqual(self.runs(), [(FIRST, f"waiting: {SECOND} is 23 of 24 hours old")])
         self.world["hours"][SECOND] = 24
         self.script("run")
         self.assertEqual(self.runs(), [(SECOND, f"updated to {SECOND}")])
         self.assertEqual(self.good.read_text().strip(), SECOND)
-        self.assertEqual(self.launcher(), "2")
+        self.assertEqual(self.launcher(), LAUNCHER + 1)
         self.assertIn(["image", "rm", f"{IMAGE}@{FIRST}"], [call["args"] for call in self.docker])
         # A project whose copy of the script is older does not bring it back.
         self.installed()
-        self.assertEqual(self.launcher(), "2")
+        self.assertEqual(self.launcher(), LAUNCHER + 1)
 
     def test_test_host_does_not_wait(self):
         self.installed("--min-age-hours", "0")
@@ -235,12 +262,12 @@ class HostTest(unittest.TestCase):
     def test_broken_release_falls_back(self):
         self.installed()
         self.script("run")
-        self.world.update(tag=SECOND, broken=[SECOND], launcher={SECOND: 2})
+        self.world.update(tag=SECOND, broken=[SECOND], launcher={SECOND: LAUNCHER + 1})
         self.script("run")
         self.assertEqual([digest for digest, _ in self.runs()], [SECOND, FIRST])
         self.assertEqual(self.runs()[1][1], f"failed: {SECOND} did not work")
         self.assertEqual(self.good.read_text().strip(), FIRST)
-        self.assertEqual(self.launcher(), "1")
+        self.assertEqual(self.launcher(), LAUNCHER)
 
     def test_hanging_release_falls_back(self):
         self.installed()

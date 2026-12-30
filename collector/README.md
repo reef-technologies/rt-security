@@ -76,7 +76,7 @@ sudo journalctl -u rt-security-collector
 That is all. From now on it runs every night and updates itself, and the next morning's scan has the host.
 
 - **The login** is read from its file at each run, so a new password needs no action here, and the file has to
-  stay.
+  stay. A file whose `LOKI_URL` names another server than `loki.reef.pl` is refused: its login is not for us.
 - **To run it now** and see what it does: `sudo rt-security-collector run`.
 - **To remove it:** `sudo rt-security-collector remove`.
 

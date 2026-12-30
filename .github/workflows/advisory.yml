@@ -286,6 +286,10 @@ jobs:
           if is_commit "$base"; then
             log_opts="--remerge-diff $base..$head"
             echo "commits ${base:0:12}..${head:0:12}" > "$out/gitleaks-scope.txt"
+          elif [[ "$EVENT_NAME" = push && "$base" =~ ^0+$ ]]; then
+            # The push created the branch, such as the first one of a repository: every commit is new.
+            log_opts="--remerge-diff $head"
+            echo "all commits up to ${head:0:12}" > "$out/gitleaks-scope.txt"
           else
             head="$(git rev-list --no-merges -1 "$head")"
             log_opts="-1 $head"
