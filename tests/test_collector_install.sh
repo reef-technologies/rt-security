@@ -17,9 +17,10 @@ UNIT=rt-security-collector.service
 check() { echo "ok: $1"; }
 wrong() { echo "WRONG: $1"; sudo journalctl -u "$UNIT" --no-pager | tail -n 60; exit 1; }
 
-# release <name> [Dockerfile lines]: pushes a new release with the tag that the hosts follow.
+# release <name> [Dockerfile lines]: pushes a new release with the tag that the hosts follow, built at BUILT_AT.
 release() {
-  printf 'FROM %s\nLABEL release=%s\n%s\n' "$BUILT" "$1" "${2:-}" | docker build -q -t "$IMAGE:1" - > /dev/null
+  printf 'FROM %s\nLABEL release=%s\n%s\n' "$BUILT" "$1" "${2:-}" | docker build -q -t "$IMAGE:1" \
+    --build-arg SOURCE_DATE_EPOCH="${BUILT_AT:-$(date +%s)}" - > /dev/null
   docker push "$IMAGE:1" | sed -nE 's/.* digest: (sha256:[0-9a-f]{64}) .*/\1/p'
 }
 
@@ -129,6 +130,18 @@ finished
 unpack
 grep -q "^update=refused: no valid signature on $unsigned" "$RECORD/facts.txt" || wrong "the refusal in the record"
 check "refused signature"
+
+# Releases that follow each other faster than the wait: the host takes the one that it has waited for.
+cosign accept
+earlier=$(BUILT_AT=$(date -d '2 hours ago' +%s) release earlier)
+newer=$(release newer)
+sudo "$SCRIPT" install --login-file "$WORK/.env" --min-age-hours 1
+echo "$earlier" | sudo tee /var/lib/rt-security-collector/waiting > /dev/null
+sudo systemctl start "$UNIT"
+finished
+[ "$(good)" = "$earlier" ] || wrong "it did not take the release that it has waited for"
+[ "$(sudo cat /var/lib/rt-security-collector/waiting)" = "$newer" ] || wrong "it does not wait for the newer release"
+check "releases faster than the wait"
 
 sudo "$SCRIPT" remove
 for path in /etc/systemd/system/$UNIT /etc/systemd/system/rt-security-collector.timer \
